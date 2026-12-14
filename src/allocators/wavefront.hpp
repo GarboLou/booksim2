@@ -28,6 +28,7 @@
 #ifndef _WAVEFRONT_HPP_
 #define _WAVEFRONT_HPP_
 
+#include "globals.hpp"
 #include <set>
 
 #include "allocator.hpp"
@@ -37,7 +38,7 @@ class Wavefront : public DenseAllocator {
 private:
   int _last_in;
   int _last_out;
-  set<pair<int, int> > _priorities;
+  set<pair<Priority, Priority> > _priorities;
   bool _skip_diags;
 
 protected:
@@ -50,7 +51,7 @@ public:
 	     int inputs, int outputs, bool skip_diags = false );
   
   virtual void AddRequest( int in, int out, int label = 1, 
-			   int in_pri = 0, int out_pri = 0 );
+			   Priority in_pri = 0, Priority out_pri = 0 );
   virtual void Allocate( );
 };
 

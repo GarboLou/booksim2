@@ -1,0 +1,40 @@
+# Two-socket fabric of the 100-lane family: 16 GPUs on Gen4 x8 ports, mesh; 2 root ports per socket, 0 leaf switches per upper switch, 4 GPUs on an upper switch and 0 on a leaf, 4 switches; fabric links x8; UPI cpf 1 lat 30 credits ph 128 pd_bytes 32768
+# switch 0 socket 0 level upper lanes 48
+# switch 1 socket 0 level upper lanes 48
+# switch 2 socket 1 level upper lanes 48
+# switch 3 socket 1 level upper lanes 48
+router 0 domain 0
+router 1 domain 0
+router 2 domain 1
+router 3 domain 1
+router 4 domain 0
+router 5 domain 1
+# GPUs
+router 0 node 0 lat 1 gen 4 width 8
+router 0 node 1 lat 1 gen 4 width 8
+router 0 node 2 lat 1 gen 4 width 8
+router 0 node 3 lat 1 gen 4 width 8
+router 1 node 4 lat 1 gen 4 width 8
+router 1 node 5 lat 1 gen 4 width 8
+router 1 node 6 lat 1 gen 4 width 8
+router 1 node 7 lat 1 gen 4 width 8
+router 2 node 8 lat 1 gen 4 width 8
+router 2 node 9 lat 1 gen 4 width 8
+router 2 node 10 lat 1 gen 4 width 8
+router 2 node 11 lat 1 gen 4 width 8
+router 3 node 12 lat 1 gen 4 width 8
+router 3 node 13 lat 1 gen 4 width 8
+router 3 node 14 lat 1 gen 4 width 8
+router 3 node 15 lat 1 gen 4 width 8
+# root port
+router 4 router 0 link_type transparent lat 2 gen 4 width 8
+router 4 router 1 link_type transparent lat 2 gen 4 width 8
+router 5 router 2 link_type transparent lat 2 gen 4 width 8
+router 5 router 3 link_type transparent lat 2 gen 4 width 8
+# UPI
+router 4 router 5 link_type transparent lat 30 cpf 1 ph 128 pd_bytes 32768
+# NTB across the sockets, twin upper switches
+router 0 router 2 port_type ntb link_type nontransparent lat 20 gen 4 width 8
+router 1 router 3 port_type ntb link_type nontransparent lat 20 gen 4 width 8
+# Node 16: inert NVSwitch placeholder required by SimCCL (carries no traffic)
+router 4 node 16 lat 1 gen 4 width 8

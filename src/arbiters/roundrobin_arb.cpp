@@ -53,7 +53,7 @@ void RoundRobinArbiter::UpdateState() {
     _pointer = ( _selected + 1 ) % _size ;
 }
 
-void RoundRobinArbiter::AddRequest( int input, int id, int pri )
+void RoundRobinArbiter::AddRequest( int input, int id, Priority pri )
 {
   if(!_request[input].valid || (_request[input].pri < pri)) {
     if((_num_reqs == 0) || 
@@ -65,7 +65,7 @@ void RoundRobinArbiter::AddRequest( int input, int id, int pri )
   Arbiter::AddRequest(input, id, pri);
 }
 
-int RoundRobinArbiter::Arbitrate( int* id, int* pri ) {
+int RoundRobinArbiter::Arbitrate( int* id, Priority* pri ) {
   
   _selected = _best_input;
   
@@ -74,7 +74,7 @@ int RoundRobinArbiter::Arbitrate( int* id, int* pri ) {
 
 void RoundRobinArbiter::Clear()
 {
-  _highest_pri = numeric_limits<int>::min();
+  _highest_pri = numeric_limits<Priority>::min();
   _best_input = -1;
   Arbiter::Clear();
 }

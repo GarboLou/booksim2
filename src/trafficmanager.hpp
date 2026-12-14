@@ -110,13 +110,13 @@ protected:
 
   // ============ Injection queues ============ 
 
-  vector<vector<int> > _qtime;
+  vector<vector<SimTime> > _qtime;
   vector<vector<bool> > _qdrained;
   vector<vector<list<Flit *> > > _partial_packets;
 
-  vector<map<int, Flit *> > _total_in_flight_flits;
-  vector<map<int, Flit *> > _measured_in_flight_flits;
-  vector<map<int, Flit *> > _retired_packets;
+  vector<map<long long, Flit *> > _total_in_flight_flits;
+  vector<map<long long, Flit *> > _measured_in_flight_flits;
+  vector<map<long long, Flit *> > _retired_packets;
   bool _empty_network;
 
   bool _hold_switch_for_packet;
@@ -201,8 +201,8 @@ protected:
   vector<double> _overall_crossbar_conflict_stalls;
 #endif
 
-  vector<int> _slowest_packet;
-  vector<int> _slowest_flit;
+  vector<long long> _slowest_packet;
+  vector<long long> _slowest_flit;
 
   map<string, Stats *> _stats;
 
@@ -213,8 +213,8 @@ protected:
 
   bool _measure_latency;
 
-  int   _reset_time;
-  int   _drain_time;
+  SimTime _reset_time;
+  SimTime _drain_time;
 
   int   _total_sims;
   int   _sample_period;
@@ -234,12 +234,12 @@ protected:
   vector<double> _warmup_threshold;
   vector<double> _acc_warmup_threshold;
 
-  int _cur_id;
-  int _cur_pid;
-  int _time;
+  long long _cur_id;
+  long long _cur_pid;
+  SimTime _time;
 
-  set<int> _flits_to_watch;
-  set<int> _packets_to_watch;
+  set<long long> _flits_to_watch;
+  set<long long> _packets_to_watch;
 
   bool _print_csv_results;
 
@@ -275,7 +275,7 @@ protected:
   bool _PacketsOutstanding( ) const;
   
   virtual int  _IssuePacket( int source, int cl );
-  void _GeneratePacket( int source, int size, int cl, int time );
+  void _GeneratePacket( int source, int size, int cl, SimTime time );
 
   virtual void _ClearStats( );
 
@@ -310,7 +310,7 @@ public:
   virtual void DisplayOverallStats( ostream & os = cout ) const ;
   virtual void DisplayOverallStatsCSV( ostream & os = cout ) const ;
 
-  inline int getTime() { return _time;}
+  inline SimTime getTime() { return _time;}
   Stats * getStats(const string & name) { return _stats[name]; }
 
 };

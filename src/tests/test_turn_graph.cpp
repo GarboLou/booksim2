@@ -33,9 +33,8 @@ bool BruteCanAdd(const TurnGraph & g, const std::vector<Turn> & cand) {
   return peeled == n;
 }
 
-// Ring example: ring SW0-SW1-SW2-SW3-SW0, four a2a flows
-// each passing through one switch clockwise. Any three are fine together; the
-// fourth closes the loop.
+// Ring SW0-SW1-SW2-SW3-SW0, four flows each passing through one switch
+// clockwise: any three are admitted together, the fourth closes the loop.
 void RingExample() {
   // clockwise channels: c01=0, c12=1, c23=2, c30=3
   TurnGraph g(4);
@@ -89,9 +88,8 @@ void EdgeCases() {
   CHECK(g.CanAdd(std::vector<Turn>(1, Turn(0, 2))));   // shortcut, no cycle
   g.Remove(chain);
 
-  // Joint cycle: with c->d, d->e, e->f, f->a in use, the
-  // candidate {a->b, b->c} closes a cycle only as a pair; each turn alone is
-  // safe against the old graph.
+  // With c->d, d->e, e->f, f->a in use, the candidate {a->b, b->c} closes a
+  // cycle only as a pair; each turn alone is safe.
   enum { a, b, c, d, e, f };
   TurnGraph six(6);
   std::vector<Turn> in_use;
@@ -112,8 +110,8 @@ void EdgeCases() {
   CHECK(six.IsAcyclic());
 }
 
-// Randomized: interleave admissions and releases; CanAdd must agree with the
-// brute-force check and the graph must stay acyclic throughout.
+// Random admissions and releases: CanAdd agrees with the brute-force check
+// and the graph stays acyclic.
 void Randomized() {
   srand(12345);
   const int n = 8;
@@ -143,8 +141,8 @@ void Randomized() {
   CHECK(admitted > 1000 && refused > 1000);   // both branches exercised
 }
 
-// Unit lifetime: a unit's turns stay registered until it is fully generated
-// and its last packet has retired, even if all earlier packets have retired.
+// A unit's turns stay registered until it is fully generated and its last
+// packet has retired.
 void UnitLifetime() {
   std::vector<Turn> path(1, Turn(0, 1));
   std::vector<Turn> other(1, Turn(1, 0));   // would close a loop with `path`
@@ -154,8 +152,7 @@ void UnitLifetime() {
   CHECK(u >= 0);
   CHECK_EQ(lf.Graph(0).Refs(0, 1), 1);
 
-  // Generation pauses with every generated packet already retired: the unit is
-  // not fully generated, so its turns must stay registered.
+  // Every generated packet has retired, but the unit is not fully generated: turns stay.
   lf.PacketGenerated(u);
   lf.PacketGenerated(u);
   lf.PacketRetired(u);

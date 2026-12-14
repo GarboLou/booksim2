@@ -28,6 +28,7 @@
 #ifndef _BUFFER_HPP_
 #define _BUFFER_HPP_
 
+#include "globals.hpp"
 #include <vector>
 
 #include "vc.hpp"
@@ -121,7 +122,7 @@ public:
     return _vc[vc]->GetOutputVC( );
   }
 
-  inline int GetPriority( int vc ) const
+  inline Priority GetPriority( int vc ) const
   {
     return _vc[vc]->GetPriority( );
   }

@@ -1,7 +1,6 @@
-// Engine lifecycle: several complete
-// simulations one after another in one process, on different topologies and
-// modes, must give identical results; and the per-flow CSV is streamed, so a
-// run keeps no history of completed flows.
+// Engine lifecycle: repeated simulations in one process, on different
+// topologies and modes, give identical results, and a run keeps no history of
+// completed flows.
 
 #include <cstdlib>
 #include <cstring>
@@ -115,10 +114,7 @@ long RssKib() {
 }
 
 // Many short waves of typed flows (Posted, Non-Posted, Completion) in one
-// engine: once warmed up, resident memory must stay flat. Retained flow
-// records (the CSV is streamed, so none may be kept) or the base class's
-// never-issued reply queue
-// would each add tens to hundreds of bytes per flow or TLP.
+// engine: once warmed up, resident memory stays flat.
 void CheckFlatMemory() {
   std::cout << "-- flat memory over repeated waves" << std::endl;
   Overrides ov;
@@ -170,8 +166,7 @@ int Lines(const std::string & s) {
 int main() {
   std::vector<Case> cases = Cases();
   std::vector<Result> first(cases.size());
-  // Three rounds over all cases: 9 engines in one process, alternating
-  // topologies, with and without a CSV stream.
+  // Three rounds over all cases; the last one without a CSV stream.
   for(int round = 0; round < 3; ++round) {
     for(size_t c = 0; c < cases.size(); ++c) {
       const bool with_csv = (round != 2);

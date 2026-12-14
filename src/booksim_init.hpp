@@ -32,24 +32,19 @@
 class Configuration;
 class TrafficManager;
 
-/* The single live TrafficManager. Defined in booksim_globals.cpp; GetSimTime()
- * and GetStats() read through it, so every router and channel in the simulator
- * depends on it being set. BookSim is a one-network-per-process design.
+/* The single live TrafficManager. GetSimTime() and GetStats() read through
+ * it, so it must be set before any router or channel runs.
  */
 extern TrafficManager * trafficManager;
 
 /* Process-wide setup that must run once, before any Network or TrafficManager
- * is constructed: populates gRoutingFunctionMap (which the TrafficManager and
- * IQRouter constructors look up) and sets gPrintActivity / gTrace / gWatchOut.
- *
- * Called by main() for the standalone binary, and by Engine::Create() when
- * BookSim is embedded as a library.
+ * is constructed: fills gRoutingFunctionMap and sets gPrintActivity, gTrace
+ * and gWatchOut.
  */
 void BooksimGlobalInit( const Configuration & config );
 
-/* Undo the parts of BooksimGlobalInit that own resources. Safe to call with no
- * matching init. Leaves gRoutingFunctionMap populated -- it is idempotent and
- * holds no ownership.
+/* Undoes the parts of BooksimGlobalInit that own resources. Safe to call
+ * with no matching init. Leaves gRoutingFunctionMap filled.
  */
 void BooksimGlobalCleanup( );
 

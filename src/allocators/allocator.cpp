@@ -65,8 +65,8 @@ void Allocator::Clear( )
   }
 }
 
-void Allocator::AddRequest( int in, int out, int label, int in_pri,
-			    int out_pri ) {
+void Allocator::AddRequest( int in, int out, int label, Priority in_pri,
+			    Priority out_pri ) {
 
   assert( ( in >= 0 ) && ( in < _inputs ) );
   assert( ( out >= 0 ) && ( out < _outputs ) );
@@ -154,7 +154,7 @@ bool DenseAllocator::ReadRequest( sRequest &req, int in, int out ) const
 }
 
 void DenseAllocator::AddRequest( int in, int out, int label, 
-				 int in_pri, int out_pri )
+				 Priority in_pri, Priority out_pri )
 {
   Allocator::AddRequest(in, out, label, in_pri, out_pri);
   assert( _request[in][out].label == -1 );
@@ -312,7 +312,7 @@ bool SparseAllocator::ReadRequest( sRequest &req, int in, int out ) const
 }
 
 void SparseAllocator::AddRequest( int in, int out, int label, 
-				  int in_pri, int out_pri )
+				  Priority in_pri, Priority out_pri )
 {
   Allocator::AddRequest(in, out, label, in_pri, out_pri);
   assert( _in_req[in].count(out) == 0 );

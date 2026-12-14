@@ -1,28 +1,18 @@
 #!/usr/bin/env python3
-"""Merge independently-generated collective traces into one, for running
-concurrent collective mixes (e.g. a ring AllReduce alongside an all-to-all,
-modeling a MoE step) through a single booksim_flowtest invocation.
+"""Merge collective traces into one, for running concurrent collective mixes
+(e.g. a ring AllReduce alongside an all-to-all) through a single
+booksim_flowtest invocation.
 
-booksim::Engine is one-per-process (see src/engine/booksim_engine.hpp) and
-booksim_flowtest loads exactly one trace file, so this is the only way to
-measure two collectives sharing the fabric: assign each trace a contiguous
-id block, rewrite its flows' ids and internal after= references by that
-block's offset (dependencies never cross trace boundaries -- collectives are
-otherwise-independent programs sharing only the fabric), and concatenate.
+Each trace gets a contiguous id block; its flows are renumbered into that
+block in file order and its after= and after_sent= references rewritten the
+same way. Dependencies never cross trace boundaries.
 
 --split does the reverse: given the manifest this produced and the --csv
-output of running the merged trace (using the trace_id column
-booksim_flowtest's per-flow CSV carries -- see src/tools/booksim_flowtest.cpp
-and src/flowtrafficmanager.cpp), bucket completed flows back into their
-original collective and report each one's own makespan/bytes/throughput
-*within the shared run* (how much that collective was individually delayed
-by contention), plus the whole-run combined makespan.
-
-Note this is deliberately not each collective's isolated makespan (run
-alone, nothing to contend with). Isolated makespans, and the resulting
-combined/sum-of-isolated ratio, require running each constituent trace by
-itself too, which is what utils/sweep.py's singleton mixes are for; this
-module only knows about the one (possibly merged) run it was given.
+output of running the merged trace (its trace_id column), it buckets the
+completed flows back into their collective and reports each one's makespan,
+bytes and throughput within the shared run, plus the combined makespan.
+Isolated makespans need a separate run of each trace (utils/sweep.py's
+singleton mixes).
 """
 
 import argparse
@@ -41,12 +31,28 @@ def merge(named_traces, out_trace, out_manifest):
     offset = 0
     for name, path in named_traces:
         headers, flows = trace_io.parse(path)
+        # Flows are numbered into exactly the block [offset, offset + len(flows))
+        # the manifest names, whatever ids the trace used, so split() finds them.
+        new_id = {}
+        for k, f in enumerate(flows):
+            if f.id in new_id:
+                raise ValueError("%s: duplicate flow id %d" % (path, f.id))
+            new_id[f.id] = offset + k
+
+        def renumber(deps, f):
+            for a in deps:
+                if a not in new_id:
+                    raise ValueError("%s: flow %d depends on flow %d, which is not in this trace"
+                                     % (path, f.id, a))
+            return [new_id[a] for a in deps]
+
         rewritten = []
         for f in flows:
             rewritten.append(trace_io.Flow(
-                id=f.id + offset,
+                id=new_id[f.id],
                 src=f.src, dst=f.dst, bytes=f.bytes,
-                after=[a + offset for a in f.after],
+                after=renumber(f.after, f),
+                after_sent=renumber(f.after_sent, f),
                 at=f.at,
                 pcie_class=f.pcie_class,
             ))
@@ -88,7 +94,7 @@ def split(manifest_path, csv_path, out_prefix):
             trace_id = int(row["trace_id"])
             name = _bucket_for(trace_id, constituents)
             if name is None:
-                continue  # shouldn't happen for a well-formed manifest/csv pair
+                continue
             buckets[name].append(row)
 
     per_collective = {}
@@ -109,10 +115,7 @@ def split(manifest_path, csv_path, out_prefix):
     all_rows = [r for rows in buckets.values() for r in rows]
     combined_makespan = max((int(r["t_done"]) for r in all_rows), default=0)
 
-    # Deliberately no "vs isolated sum" here -- that needs each collective's
-    # makespan from a separate solo run, which this function doesn't have
-    # (see module docstring). sweep.py computes that, from its own singleton-
-    # mix rows, once this per-collective/combined data is available.
+    # No "vs isolated sum" here: that needs each collective's solo run (sweep.py computes it).
     result = {
         "per_collective": per_collective,
         "combined_makespan": combined_makespan,
@@ -149,7 +152,10 @@ def main():
     for spec in args.trace:
         name, path = spec.split("=", 1)
         named.append((name, path))
-    manifest = merge(named, args.out, args.manifest)
+    try:
+        manifest = merge(named, args.out, args.manifest)
+    except ValueError as e:
+        sys.exit("merge_traces: %s" % e)
     sys.stderr.write("merged %d traces -> %s (%s)\n" % (len(named), args.out, args.manifest))
     for c in manifest["constituents"]:
         sys.stderr.write("  %s: ids [%d, %d)\n" % (c["name"], c["id_lo"], c["id_hi"]))

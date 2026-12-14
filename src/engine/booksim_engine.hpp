@@ -15,17 +15,9 @@
 #include <utility>
 #include <vector>
 
-// Embeddable front door to BookSim.
-//
-// Deliberately exposes no BookSim types: booksim.hpp puts "using namespace std"
-// at global scope and globals.hpp declares a bare ::GetSimTime(), neither of
-// which should leak into a host program's translation units (in particular
-// ASTRA-sim's, which has its own notion of simulation time).
-//
-// One Engine per process. BookSim keeps the live TrafficManager, the Flit and
-// Credit free pools, the routing function map and the topology globals in
-// process-wide state, so a second concurrent instance is not supported.
-// Sequential create/destroy/create is.
+// Embeddable front door to BookSim. Exposes no BookSim types, so BookSim's
+// global-scope names do not leak into the host program.
+// One Engine per process at a time: BookSim keeps its state in globals.
 namespace booksim {
 
 typedef uint64_t FlowId;
@@ -36,34 +28,33 @@ struct FlowDesc {
   int      dst;
   uint64_t bytes;
   int      cls;    // traffic class; 0 unless the config defines more
-  // PCIe ordering class, for the VC-range/credit-pool separation that keeps
-  // a flood of one category from starving another. It separates credit pools
-  // but does not enforce PCIe's transaction ordering rules.
-  //   0 = unset (gets the full, undivided VC pool, as stock BookSim)
-  //   1 = Posted     (maps to Flit::WRITE_REQUEST)
-  //   2 = Non-Posted (maps to Flit::READ_REQUEST)
-  //   3 = Completion (maps to Flit::READ_REPLY)
+  // PCIe class. It selects the VC range and credit pool; ordering rules are
+  // not enforced.
+  //   0 = unset (takes the configuration's pcie_default_class)
+  //   1 = Posted, 2 = Non-Posted, 3 = Completion
+  //   4 = Read transaction: dst pulls the bytes from src with Non-Posted
+  //       requests and src answers with Completions.
   int      pcie_class;
-  void *   user;   // opaque, echoed back to the callbacks verbatim
+  void *   user;   // opaque, echoed back to the callbacks
   FlowDesc() : src(-1), dst(-1), bytes(0), cls(0), pcie_class(0), user(0) {}
 };
 
-// time_ns is the engine clock at which the event occurred. ctx is the cookie
-// supplied at registration.
-typedef void (*FlowCb)(FlowId id, void * user, uint64_t time_ns, void * ctx);
+// time is the engine clock in cycles. ctx is the pointer given at registration.
+typedef void (*FlowCb)(FlowId id, void * user, uint64_t time, void * ctx);
 
 class Engine {
 public:
-  // Builds the network and traffic manager from a BookSim config file.
-  // `overrides` are applied after parsing, as (key, value) pairs in the same
-  // syntax the file uses. Returns NULL on failure; note that BookSim reports
-  // most configuration errors by terminating the process.
+  // Builds the network and traffic manager from a BookSim config file, then
+  // applies the (key, value) overrides. Returns NULL on failure, but BookSim
+  // exits the process on most configuration errors.
   static Engine * Create(const std::string & config_file,
                          const std::vector<std::pair<std::string, std::string> > & overrides);
   ~Engine();
 
   int      NumNodes() const;
   uint64_t Time() const;    // cycles; one cycle is ns_per_cycle nanoseconds
+  double   NsPerCycle() const;             // the configuration's ns_per_cycle
+  uint64_t NsToCycles(uint64_t ns) const;  // rounded to the nearest cycle
   bool     IsIdle() const;  // nothing queued, in flight, or awaiting credit
 
   void     Step();                  // advance exactly one cycle
@@ -71,24 +62,32 @@ public:
 
   FlowId   InjectFlow(const FlowDesc & d);
 
-  // Fired after the cycle in which they occur, never re-entrantly from inside
-  // a cycle. A callback may call InjectFlow(); the flow starts the next cycle.
+  // Fired after the cycle in which the event occurs, never from inside a
+  // cycle. A callback may call InjectFlow(); the flow starts the next cycle.
   void     SetOnSendComplete(FlowCb cb, void * ctx);  // last byte left the source
   void     SetOnRecvComplete(FlowCb cb, void * ctx);  // last byte reached the sink
 
   uint64_t FlowsOutstanding() const;
 
   void     DumpStats(std::ostream & os) const;
-  // Per-flow CSV, streamed: header now, one row per flow as it completes.
-  // Call before injecting flows; os must outlive the Engine or a later
-  // SetFlowCsv(NULL). Completed flows are not retained, CSV or not.
+  // Per-flow CSV: header now, one row per flow as it completes. Call before
+  // injecting flows; os must outlive the Engine or a later SetFlowCsv(NULL).
   void     SetFlowCsv(std::ostream * os);
   // Pinned-multipath unit counts and loop-free admission statistics.
   void     DumpMultipathStats(std::ostream & os) const;
   // Per-TLP latency (network and total) and switches-traversed statistics.
   void     DumpPacketStats(std::ostream & os) const;
+  // Per-link utilization over the run: busiest links on os, every link
+  // direction as CSV rows on csv when it is not NULL.
+  void     DumpLinkStats(std::ostream & os, std::ostream * csv) const;
+  // Cumulative flits per link direction. kind is node_to_switch,
+  // switch_to_node, pcie or ntb; cpf is cycles per flit. Fixed order across calls.
+  struct LinkCount { std::string kind; int src; int dst; int cpf; uint64_t flits; };
+  void     LinkCounts(std::vector<LinkCount> & out) const;
+  // Sum of LinkCounts' flits: a progress measure when no flow completes.
+  uint64_t TotalLinkFlits() const;
 
-  // pcie_credits = 1: once idle, every header and data credit must be back.
+  // With pcie_credits = 1, an idle engine must have every credit back.
   bool     PcieCreditsEnabled() const;
   bool     PcieCreditsIdle() const;
 

@@ -59,6 +59,8 @@ public:
   int    NumSamples( ) const;
 
   void AddSample( double val );
+  // Simulation-time differences are 64-bit; sample them as doubles.
+  inline void AddSample( long long val ) { AddSample( (double)val ); }
   inline void AddSample( int val ) {
     AddSample( (double)val );
   }

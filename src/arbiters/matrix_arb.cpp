@@ -69,13 +69,13 @@ void MatrixArbiter::UpdateState() {
   }
 }
 
-void MatrixArbiter::AddRequest( int input, int id, int pri )
+void MatrixArbiter::AddRequest( int input, int id, Priority pri )
 {
   _last_req = input;
   Arbiter::AddRequest(input, id, pri);
 }
 
-int MatrixArbiter::Arbitrate( int* id, int* pri ) {
+int MatrixArbiter::Arbitrate( int* id, Priority* pri ) {
   
   // avoid running arbiter if it has not recevied at least two requests
   // (in this case, requests and grants are identical)

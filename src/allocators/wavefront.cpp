@@ -43,7 +43,7 @@ Wavefront::Wavefront( Module *parent, const string& name,
 }
 
 void Wavefront::AddRequest( int in, int out, int label, 
-			    int in_pri, int out_pri )
+			    Priority in_pri, Priority out_pri )
 {
   DenseAllocator::AddRequest(in, out, label, in_pri, out_pri);
   _num_requests++;
@@ -73,7 +73,7 @@ void Wavefront::Allocate( )
 
     // otherwise we have to loop through the diagonals of request matrix
 
-    for(set<pair<int, int> >::const_reverse_iterator iter = 
+    for(set<pair<Priority, Priority> >::const_reverse_iterator iter = 
 	  _priorities.rbegin();
 	iter != _priorities.rend(); ++iter) {
       

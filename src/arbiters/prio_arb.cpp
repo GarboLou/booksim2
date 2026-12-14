@@ -44,7 +44,7 @@ void PriorityArbiter::Clear( )
   _requests.clear( );
 }
 
-void PriorityArbiter::AddRequest( int in, int label, int pri )
+void PriorityArbiter::AddRequest( int in, int label, Priority pri )
 {
   sRequest r;
   list<sRequest>::iterator insert_point;
@@ -105,7 +105,8 @@ void PriorityArbiter::Arbitrate( )
 {
   list<sRequest>::iterator p;
 
-  int max_index, max_pri;
+  int max_index;
+  Priority max_pri;
   bool wrapped;
 
   //MERGENOTE

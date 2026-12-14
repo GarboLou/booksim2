@@ -170,8 +170,8 @@ IQRouter::IQRouter( Configuration const & config, Module *parent,
   _hold_switch_for_packet = (config.GetInt("hold_switch_for_packet") > 0);
   _whole_tlp = (config.GetInt("whole_tlp") > 0);
   if(_whole_tlp) {
-    // A TLP must never stall half-sent while holding its output: whole-TLP
-    // credit admission guarantees room downstream for all of it.
+    // Whole-TLP credit admission guarantees room downstream for all of a
+    // TLP, so it never stalls half-sent while holding its output.
     if(config.GetInt("pcie_credits") <= 0) {
       Error("whole_tlp = 1 needs pcie_credits = 1 (whole-TLP credit admission)");
     }
@@ -437,9 +437,9 @@ void IQRouter::_InputQueuing( )
 
   while(!_proc_credits.empty()) {
 
-    pair<int, pair<Credit *, int> > const & item = _proc_credits.front();
+    pair<SimTime, pair<Credit *, int> > const & item = _proc_credits.front();
 
-    int const time = item.first;
+    SimTime const time = item.first;
     if(GetSimTime() < time) {
       break;
     }
@@ -478,11 +478,11 @@ void IQRouter::_RouteEvaluate( )
 {
   assert(_routing_delay);
 
-  for(deque<pair<int, pair<int, int> > >::iterator iter = _route_vcs.begin();
+  for(deque<pair<SimTime, pair<int, int> > >::iterator iter = _route_vcs.begin();
       iter != _route_vcs.end();
       ++iter) {
     
-    int const time = iter->first;
+    SimTime const time = iter->first;
     if(time >= 0) {
       break;
     }
@@ -518,9 +518,9 @@ void IQRouter::_RouteUpdate( )
 
   while(!_route_vcs.empty()) {
 
-    pair<int, pair<int, int> > const & item = _route_vcs.front();
+    pair<SimTime, pair<int, int> > const & item = _route_vcs.front();
 
-    int const time = item.first;
+    SimTime const time = item.first;
     if((time < 0) || (GetSimTime() < time)) {
       break;
     }
@@ -572,11 +572,11 @@ void IQRouter::_VCAllocEvaluate( )
 
   bool watched = false;
 
-  for(deque<pair<int, pair<pair<int, int>, int> > >::iterator iter = _vc_alloc_vcs.begin();
+  for(deque<pair<SimTime, pair<pair<int, int>, int> > >::iterator iter = _vc_alloc_vcs.begin();
       iter != _vc_alloc_vcs.end();
       ++iter) {
 
-    int const time = iter->first;
+    SimTime const time = iter->first;
     if(time >= 0) {
       break;
     }
@@ -608,8 +608,8 @@ void IQRouter::_VCAllocEvaluate( )
     OutputSet const * const route_set = cur_buf->GetRouteSet(vc);
     assert(route_set);
 
-    int const out_priority = cur_buf->GetPriority(vc);
-    set<OutputSet::sSetElement> const setlist = route_set->GetSet();
+    Priority const out_priority = cur_buf->GetPriority(vc);
+    set<OutputSet::sSetElement> const & setlist = route_set->GetSet();
 
     bool elig = false;
     bool cred = false;
@@ -644,10 +644,10 @@ void IQRouter::_VCAllocEvaluate( )
       for(int out_vc = vc_start; out_vc <= vc_end; ++out_vc) {
 	assert((out_vc >= 0) && (out_vc < _vcs));
 
-	int in_priority = iset->pri;
+	Priority in_priority = iset->pri;
 	if(_vc_prioritize_empty && !dest_buf->IsEmptyFor(out_vc)) {
 	  assert(in_priority >= 0);
-	  in_priority += numeric_limits<int>::min();
+	  in_priority += numeric_limits<Priority>::min();   // speculative requests rank below all others; priorities are >= 0, so no overflow
 	}
 
 	// On the input input side, a VC might request several output VCs. 
@@ -721,11 +721,11 @@ void IQRouter::_VCAllocEvaluate( )
     _vc_allocator->PrintGrants( gWatchOut );
   }
 
-  for(deque<pair<int, pair<pair<int, int>, int> > >::iterator iter = _vc_alloc_vcs.begin();
+  for(deque<pair<SimTime, pair<pair<int, int>, int> > >::iterator iter = _vc_alloc_vcs.begin();
       iter != _vc_alloc_vcs.end();
       ++iter) {
 
-    int const time = iter->first;
+    SimTime const time = iter->first;
     if(time >= 0) {
       break;
     }
@@ -791,11 +791,11 @@ void IQRouter::_VCAllocEvaluate( )
     return;
   }
 
-  for(deque<pair<int, pair<pair<int, int>, int> > >::iterator iter = _vc_alloc_vcs.begin();
+  for(deque<pair<SimTime, pair<pair<int, int>, int> > >::iterator iter = _vc_alloc_vcs.begin();
       iter != _vc_alloc_vcs.end();
       ++iter) {
     
-    int const time = iter->first;
+    SimTime const time = iter->first;
     assert(time >= 0);
     if(GetSimTime() < time) {
       break;
@@ -859,9 +859,9 @@ void IQRouter::_VCAllocUpdate( )
 
   while(!_vc_alloc_vcs.empty()) {
 
-    pair<int, pair<pair<int, int>, int> > const & item = _vc_alloc_vcs.front();
+    pair<SimTime, pair<pair<int, int>, int> > const & item = _vc_alloc_vcs.front();
 
-    int const time = item.first;
+    SimTime const time = item.first;
     if((time < 0) || (GetSimTime() < time)) {
       break;
     }
@@ -948,11 +948,11 @@ void IQRouter::_SWHoldEvaluate( )
 {
   assert(_hold_switch_for_packet);
 
-  for(deque<pair<int, pair<pair<int, int>, int> > >::iterator iter = _sw_hold_vcs.begin();
+  for(deque<pair<SimTime, pair<pair<int, int>, int> > >::iterator iter = _sw_hold_vcs.begin();
       iter != _sw_hold_vcs.end();
       ++iter) {
     
-    int const time = iter->first;
+    SimTime const time = iter->first;
     if(time >= 0) {
       break;
     }
@@ -1024,9 +1024,9 @@ void IQRouter::_SWHoldUpdate( )
 
   while(!_sw_hold_vcs.empty()) {
     
-    pair<int, pair<pair<int, int>, int> > const & item = _sw_hold_vcs.front();
+    pair<SimTime, pair<pair<int, int>, int> > const & item = _sw_hold_vcs.front();
     
-    int const time = item.first;
+    SimTime const time = item.first;
     if(time < 0) {
       break;
     }
@@ -1146,8 +1146,7 @@ void IQRouter::_SWHoldUpdate( )
       _out_queue_credits.find(input)->second->AddPcieReturn(vc, f);
       
       if(cur_buf->Empty(vc) && _whole_tlp && !f->tail) {
-	// whole_tlp: the rest of this packet is still on its way; keep the
-	// connection. Its next flit rejoins _sw_hold_vcs on arrival.
+	// whole_tlp: keep the connection. The next flit rejoins _sw_hold_vcs.
       } else if(cur_buf->Empty(vc)) {
 	if(f->watch) {
 	  *gWatchOut << GetSimTime() << " | " << FullName() << " | "
@@ -1219,9 +1218,8 @@ void IQRouter::_SWHoldUpdate( )
       assert(held_expanded_output >= 0);
 
       if(_whole_tlp) {
-	// whole_tlp: a full output queue only delays the rest of the TLP;
-	// never hand its link to another packet mid-TLP. Credits for the
-	// whole TLP were reserved with its head, so this clears.
+	// whole_tlp: a full output queue only delays the rest of the TLP.
+	// Never hand its link to another packet mid-TLP.
 	_sw_hold_vcs.push_back(make_pair(-1, make_pair(item.second.first, -1)));
 	_sw_hold_vcs.pop_front();
 	continue;
@@ -1249,6 +1247,14 @@ void IQRouter::_SWHoldUpdate( )
 //------------------------------------------------------------------------------
 // switch allocation
 //------------------------------------------------------------------------------
+
+// whole_tlp: a one-flit header-only TLP (a read request) is forwarded as soon
+// as its output is free, also while its input port passes a data TLP of
+// another queue. Otherwise two steady data streams could starve it.
+bool IQRouter::_HeaderOnlyTlp(Flit const * f) const
+{
+  return _whole_tlp && f->head && f->tail && f->pcie_payload == 0;
+}
 
 bool IQRouter::_TlpCanStart(int input, int vc, int output) const
 {
@@ -1287,18 +1293,18 @@ bool IQRouter::_SWAllocAddReq(int input, int vc, int output)
     return false;   // store-and-forward: wait for the tail
   }
 
-  if((_switch_hold_in[expanded_input] < 0) &&
+  if((_switch_hold_in[expanded_input] < 0 || _HeaderOnlyTlp(f)) &&
      (_switch_hold_out[expanded_output] < 0)) {
     
     Allocator * allocator = _sw_allocator;
-    int prio = cur_buf->GetPriority(vc);
+    Priority prio = cur_buf->GetPriority(vc);
     
     if(_speculative && (cur_buf->GetState(vc) == VC::vc_alloc)) {
       if(_spec_sw_allocator) {
 	allocator = _spec_sw_allocator;
       } else {
 	assert(prio >= 0);
-	prio += numeric_limits<int>::min();
+	prio += numeric_limits<Priority>::min();   // speculative penalty, full priority width
       }
     }
     
@@ -1372,11 +1378,11 @@ void IQRouter::_SWAllocEvaluate( )
 {
   bool watched = false;
 
-  for(deque<pair<int, pair<pair<int, int>, int> > >::iterator iter = _sw_alloc_vcs.begin();
+  for(deque<pair<SimTime, pair<pair<int, int>, int> > >::iterator iter = _sw_alloc_vcs.begin();
       iter != _sw_alloc_vcs.end();
       ++iter) {
 
-    int const time = iter->first;
+    SimTime const time = iter->first;
     if(time >= 0) {
       break;
     }
@@ -1441,7 +1447,7 @@ void IQRouter::_SWAllocEvaluate( )
     OutputSet const * const route_set = cur_buf->GetRouteSet(vc);
     assert(route_set);
     
-    set<OutputSet::sSetElement> const setlist = route_set->GetSet();
+    set<OutputSet::sSetElement> const & setlist = route_set->GetSet();
     
     assert(!_noq || (setlist.size() == 1));
 
@@ -1536,11 +1542,11 @@ void IQRouter::_SWAllocEvaluate( )
     }
   }
   
-  for(deque<pair<int, pair<pair<int, int>, int> > >::iterator iter = _sw_alloc_vcs.begin();
+  for(deque<pair<SimTime, pair<pair<int, int>, int> > >::iterator iter = _sw_alloc_vcs.begin();
       iter != _sw_alloc_vcs.end();
       ++iter) {
 
-    int const time = iter->first;
+    SimTime const time = iter->first;
     if(time >= 0) {
       break;
     }
@@ -1677,11 +1683,11 @@ void IQRouter::_SWAllocEvaluate( )
     return;
   }
 
-  for(deque<pair<int, pair<pair<int, int>, int> > >::iterator iter = _sw_alloc_vcs.begin();
+  for(deque<pair<SimTime, pair<pair<int, int>, int> > >::iterator iter = _sw_alloc_vcs.begin();
       iter != _sw_alloc_vcs.end();
       ++iter) {
 
-    int const time = iter->first;
+    SimTime const time = iter->first;
     assert(time >= 0);
     if(GetSimTime() < time) {
       break;
@@ -1716,7 +1722,7 @@ void IQRouter::_SWAllocEvaluate( )
       assert(f);
       assert(f->vc == vc);
 
-      if((_switch_hold_in[expanded_input] >= 0) ||
+      if((_switch_hold_in[expanded_input] >= 0 && !_HeaderOnlyTlp(f)) ||
 	 (_switch_hold_out[expanded_output] >= 0)) {
 	if(f->watch) {
 	  *gWatchOut << GetSimTime() << " | " << FullName() << " | "
@@ -1881,9 +1887,9 @@ void IQRouter::_SWAllocUpdate( )
 {
   while(!_sw_alloc_vcs.empty()) {
 
-    pair<int, pair<pair<int, int>, int> > const & item = _sw_alloc_vcs.front();
+    pair<SimTime, pair<pair<int, int>, int> > const & item = _sw_alloc_vcs.front();
 
-    int const time = item.first;
+    SimTime const time = item.first;
     if((time < 0) || (GetSimTime() < time)) {
       break;
     }
@@ -1916,8 +1922,9 @@ void IQRouter::_SWAllocUpdate( )
     if(expanded_output >= 0) {
       
       int const expanded_input = input * _input_speedup + vc % _input_speedup;
-      assert(_switch_hold_vc[expanded_input] < 0);
-      assert(_switch_hold_in[expanded_input] < 0);
+      // Only a header-only TLP may leave an input that holds a connection.
+      assert(_switch_hold_vc[expanded_input] < 0 || _HeaderOnlyTlp(f));
+      assert(_switch_hold_in[expanded_input] < 0 || _HeaderOnlyTlp(f));
       assert(_switch_hold_out[expanded_output] < 0);
 
       int const output = expanded_output / _output_speedup;
@@ -1937,7 +1944,7 @@ void IQRouter::_SWAllocUpdate( )
 	int const vc_offset = _vc_rr_offset[output*_classes+cl];
 
 	match_vc = -1;
-	int match_prio = numeric_limits<int>::min();
+	Priority match_prio = numeric_limits<Priority>::min();
 
 	const OutputSet * route_set = cur_buf->GetRouteSet(vc);
 	set<OutputSet::sSetElement> const setlist = route_set->GetSet();
@@ -1967,10 +1974,10 @@ void IQRouter::_SWAllocUpdate( )
 	    for(int out_vc = vc_start; out_vc <= vc_end; ++out_vc) {
 	      assert((out_vc >= 0) && (out_vc < _vcs));
 	      
-	      int vc_prio = iset->pri;
+	      Priority vc_prio = iset->pri;
 	      if(_vc_prioritize_empty && !dest_buf->IsEmptyFor(out_vc)) {
 		assert(vc_prio >= 0);
-		vc_prio += numeric_limits<int>::min();
+		vc_prio += numeric_limits<Priority>::min();   // speculative penalty, full priority width
 	      }
 
 	      // FIXME: This check should probably be performed in Evaluate(), 
@@ -2087,8 +2094,7 @@ void IQRouter::_SWAllocUpdate( )
 	if(f->tail) {
 	  cur_buf->SetState(vc, VC::idle);
 	} else if(_whole_tlp) {
-	  // whole_tlp: reserve the connection for the rest of this packet;
-	  // its next flit joins _sw_hold_vcs when it arrives.
+	  // whole_tlp: reserve the connection for the rest of this packet.
 	  _switch_hold_vc[expanded_input] = vc;
 	  _switch_hold_in[expanded_input] = expanded_output;
 	  _switch_hold_out[expanded_output] = expanded_input;
@@ -2185,11 +2191,11 @@ void IQRouter::_SWAllocUpdate( )
 
 void IQRouter::_SwitchEvaluate( )
 {
-  for(deque<pair<int, pair<Flit *, pair<int, int> > > >::iterator iter = _crossbar_flits.begin();
+  for(deque<pair<SimTime, pair<Flit *, pair<int, int> > > >::iterator iter = _crossbar_flits.begin();
       iter != _crossbar_flits.end();
       ++iter) {
     
-    int const time = iter->first;
+    SimTime const time = iter->first;
     if(time >= 0) {
       break;
     }
@@ -2217,9 +2223,9 @@ void IQRouter::_SwitchUpdate( )
 {
   while(!_crossbar_flits.empty()) {
 
-    pair<int, pair<Flit *, pair<int, int> > > const & item = _crossbar_flits.front();
+    pair<SimTime, pair<Flit *, pair<int, int> > > const & item = _crossbar_flits.front();
 
-    int const time = item.first;
+    SimTime const time = item.first;
     if((time < 0) || (GetSimTime() < time)) {
       break;
     }
@@ -2290,9 +2296,8 @@ void IQRouter::_OutputQueuing( )
 void IQRouter::_SendFlits( )
 {
   for ( int output = 0; output < _outputs; ++output ) {
-    // IsReady() is false while a narrower/slower link is still serializing the
-    // previous flit; leaving the flit queued lets output_buffer_size propagate
-    // the resulting pressure back through switch and VC allocation.
+    // A slower link is not ready while it serializes the previous flit. The
+    // flit stays queued, so output_buffer_size pushes the pressure back.
     if ( !_output_buffer[output].empty( ) &&
 	 _output_channels[output]->IsReady( ) ) {
       Flit * const f = _output_buffer[output].front( );
@@ -2347,6 +2352,12 @@ int IQRouter::GetUsedCredit(int o) const
   return dest_buf->Occupancy();
 }
 
+bool IQRouter::OutputAtCreditLimit(int o, unsigned types) const
+{
+  assert((o >= 0) && (o < _outputs));
+  return _next_buf[o]->AtCreditLimit(types);
+}
+
 int IQRouter::GetBufferOccupancy(int i) const {
   assert(i >= 0 && i < _inputs);
   return _buf[i]->GetOccupancy();
@@ -2387,6 +2398,30 @@ vector<int> IQRouter::FreeCredits() const
     }
   }
   return result;
+}
+
+void IQRouter::SetOutputPcieCredits(int output, const Configuration & port_config)
+{
+  assert((output >= 0) && (output < _outputs));
+  // BufferState reads its layout and credits at construction, so the port
+  // gets a fresh one. Must run before any flit moves.
+  assert(_next_buf[output]->Occupancy() == 0);
+  _RemoveChild(_next_buf[output]);
+  delete _next_buf[output];
+  ostringstream module_name;
+  module_name << "next_vc_o" << output;
+  _next_buf[output] = new BufferState(port_config, this, module_name.str());
+}
+
+void IQRouter::SetInputStorage(int input, const Configuration & port_config)
+{
+  assert((input >= 0) && (input < _inputs));
+  assert(_buf[input]->GetOccupancy() == 0);
+  _RemoveChild(_buf[input]);
+  delete _buf[input];
+  ostringstream module_name;
+  module_name << "buf_" << input;
+  _buf[input] = new Buffer(port_config, _outputs, this, module_name.str());
 }
 
 vector<int> IQRouter::MaxCredits() const

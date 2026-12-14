@@ -81,8 +81,10 @@ void Flit::Reset()
   ph = -1;
   data = 0;
   path_key = -1;
+  path_reverse = false;
   lf_unit = -1;
   pcie_payload = -1;
+  pcie_tag = -1;
   pcie_data_ret = 0;
 }  
 
@@ -103,9 +105,8 @@ void Flit::Free() {
   _free.push(this);
 }
 
-// Deletes every flit ever allocated, so the free list must be emptied too:
-// it holds pointers into the same objects, and a later engine in the same
-// process would otherwise reuse freed memory.
+// The free list points into the deleted objects, so it is emptied too.
+// Otherwise a later engine in the same process would reuse freed memory.
 void Flit::FreeAll() {
   while(!_all.empty()) {
     delete _all.top();

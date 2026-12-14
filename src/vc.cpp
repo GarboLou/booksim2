@@ -96,7 +96,7 @@ void VC::AddFlit( Flit *f )
     
   // update flit priority before adding to VC buffer
   if(_pri_type == local_age_based) {
-    f->pri = numeric_limits<int>::max() - GetSimTime();
+    f->pri = numeric_limits<Priority>::max() - GetSimTime();   // local age: older flits rank higher, 64-bit
     assert(f->pri >= 0);
   } else if(_pri_type == hop_count_based) {
     f->pri = f->hops;

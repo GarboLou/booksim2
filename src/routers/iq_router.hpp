@@ -69,14 +69,14 @@ class IQRouter : public Router {
   
   map<int, Flit *> _in_queue_flits;
 
-  deque<pair<int, pair<Credit *, int> > > _proc_credits;
+  deque<pair<SimTime, pair<Credit *, int> > > _proc_credits;
 
-  deque<pair<int, pair<int, int> > > _route_vcs;
-  deque<pair<int, pair<pair<int, int>, int> > > _vc_alloc_vcs;  
-  deque<pair<int, pair<pair<int, int>, int> > > _sw_hold_vcs;
-  deque<pair<int, pair<pair<int, int>, int> > > _sw_alloc_vcs;
+  deque<pair<SimTime, pair<int, int> > > _route_vcs;
+  deque<pair<SimTime, pair<pair<int, int>, int> > > _vc_alloc_vcs;  
+  deque<pair<SimTime, pair<pair<int, int>, int> > > _sw_hold_vcs;
+  deque<pair<SimTime, pair<pair<int, int>, int> > > _sw_alloc_vcs;
 
-  deque<pair<int, pair<Flit *, pair<int, int> > > > _crossbar_flits;
+  deque<pair<SimTime, pair<Flit *, pair<int, int> > > > _crossbar_flits;
 
   map<int, Credit *> _out_queue_credits;
 
@@ -103,13 +103,12 @@ class IQRouter : public Router {
   vector<int> _switch_hold_vc;
 
   // whole_tlp: a packet keeps its switch connection from head to tail, so
-  // every output link carries each TLP whole, as PCIe does. Stock
-  // hold_switch_for_packet lets go whenever the input runs dry, which in
-  // cut-through operation is after nearly every flit. A head starts only if
-  // its input link is at least as fast as the output (cut-through) or its
+  // every output link carries each TLP whole, as PCIe does. A head starts only
+  // if its input link is at least as fast as the output (cut-through) or its
   // tail has arrived (store-and-forward), so the output never idles mid-TLP.
   bool _whole_tlp;
   bool _TlpCanStart(int input, int vc, int output) const;
+  bool _HeaderOnlyTlp(Flit const * f) const;
 
   bool _noq;
   int  _noq_vcs_per_output;
@@ -167,6 +166,8 @@ public:
   virtual ~IQRouter( );
   
   virtual void AddOutputChannel(FlitChannel * channel, CreditChannel * backchannel);
+  virtual void SetOutputPcieCredits(int output, const Configuration & port_config);
+  virtual void SetInputStorage(int input, const Configuration & port_config);
 
   virtual void ReadInputs( );
   virtual void WriteOutputs( );
@@ -174,6 +175,7 @@ public:
   void Display( ostream & os = cout ) const;
 
   virtual int GetUsedCredit(int o) const;
+  virtual bool OutputAtCreditLimit(int o, unsigned types) const;
   virtual int GetBufferOccupancy(int i) const;
 
 #ifdef TRACK_BUFFERS

@@ -1,23 +1,15 @@
 #!/usr/bin/env python3
 """Rank placement search: which physical GPU should each logical rank sit on.
 
-A placement is exactly gen_collective.py's --order string: a permutation
-`order[logical_rank] -> physical_node_id`. The search operates at switch
-granularity, not GPU granularity: which specific co-located GPU on a switch
-is "rank i" vs "rank i+1" never changes which inter-switch link carries which
-hop, so intra-switch order is fixed (ascending physical node id) and only the
-switch-visiting sequence is searched. This is what collapses the search from
-N! (over GPUs; 40,320 for 8 GPUs) to S! (over switches; 24 for 4 switches,
-before rotations and reflections of the ring are folded away).
+A placement is gen_collective.py's --order string: a permutation
+`order[logical_rank] -> physical_node_id`. The search works at switch
+granularity: the order of the GPUs on one switch does not change which
+inter-switch link carries which hop, so intra-switch order is fixed
+(ascending node id) and only the switch-visiting sequence is searched.
 
 The proxy cost (sum of switch-graph shortest-path lengths between
-consecutive ring stops) is a shortlist filter, not ground truth. On the
-4-switch mesh_grid (2 GPUs per switch, 1 MiB ring AllReduce), the identity
-order raises the mean switches per TLP only from 1.50 to 1.75 (17%) over the
-order this module picks, but takes 2.0x as long (72,562 vs 35,958 cycles),
-because one switch-to-switch link carries two ring transfers per step. Real
-makespan from an actual booksim_flowtest run is always the final arbiter;
-this module only narrows which orders are worth running.
+consecutive ring stops) is a shortlist filter, not ground truth: the
+makespan of a booksim_flowtest run decides.
 """
 
 import argparse
@@ -27,14 +19,9 @@ import sys
 from collections import deque
 
 
-# ---------------------------------------------------------------------------
-# PCINet topology parsing (switch adjacency + GPU attachment only -- not a
-# full PCINet reader, just enough to recover the switch graph). Handles the
-# one-clause-per-line convention gen_topology.py always emits; hand-authored
-# files that chain multiple node clauses onto one line (e.g. the flat
-# example) aren't fully parsed, but a flat (single-switch) topology has no
-# placement decision to make anyway.
-# ---------------------------------------------------------------------------
+# PCINet topology parsing: switch adjacency and GPU attachment only. Handles the
+# one-clause-per-line form gen_topology.py emits; lines that chain several node
+# clauses are not fully parsed.
 
 def _read_attrs(tok, i):
     attrs = {}
@@ -68,11 +55,9 @@ class Topology:
         return self.node_switch[node_id]
 
     def gpu_nodes_by_switch(self):
-        """Real GPU nodes only, grouped by switch, sorted ascending -- this
-        is what placement search permutes over. Excludes the inert NVSwitch
-        placeholder node (see runfiles/pcie_simai_flat.txt): every real GPU
-        clause carries `port_type downstream`, the placeholder carries none,
-        which is the marker gen_topology.py itself relies on."""
+        """Real GPU nodes only, grouped by switch, sorted ascending. The inert
+        NVSwitch placeholder is left out: every real GPU clause carries
+        `port_type downstream`, the placeholder none."""
         by_switch = {s: [] for s in self.switches}
         for n, s in self.node_switch.items():
             if "port_type" in self.node_attrs.get(n, {}):
@@ -127,18 +112,13 @@ def parse_topology(path):
     return t
 
 
-# ---------------------------------------------------------------------------
 # Switch-graph automorphisms (edge-colored, so NTB links never fold onto
-# transparent ones). Exact backtracking search -- fine for the switch counts
-# in scope here (single digits to low teens); pruning on color-consistency
-# kills almost every branch on sparse graphs.
-# ---------------------------------------------------------------------------
+# transparent ones), by exact backtracking search.
 
 def switch_automorphisms(num_switches, adj, budget=20000):
-    """Returns a list of permutations (tuples) of range(num_switches) that
-    preserve the edge-colored adjacency. Bails out (returns just the
-    identity) if the search would exceed `budget` node visits -- folding
-    automorphisms is an optimization, not a correctness requirement."""
+    """Permutations (tuples) of range(num_switches) that preserve the
+    edge-colored adjacency. Returns just the identity if the search would
+    exceed `budget` node visits: folding is an optimization only."""
     S = num_switches
     perm = [None] * S
     used = [False] * S
@@ -178,8 +158,7 @@ def switch_automorphisms(num_switches, adj, budget=20000):
 
 
 def shortest_paths(num_switches, adj):
-    """All-pairs shortest path length (hop count; the proxy's pluggable edge
-    weight -- becomes bandwidth-aware once the NTB derate is calibrated)."""
+    """All-pairs shortest path length (hop count)."""
     dist = [[None] * num_switches for _ in range(num_switches)]
     neighbors = {s: [] for s in range(num_switches)}
     for key in adj:
@@ -219,10 +198,8 @@ def canonical_necklace(seq, automorphisms):
     return best
 
 
-# Above this many switches, exact S!-enumeration is not attempted; fall back
-# to structured + sampled candidates instead. Automorphism folding is capped
-# separately (switch_automorphisms' own `budget`) since a dense graph's
-# automorphism group can be large even for small S (e.g. full_mesh's is S!).
+# Above this many switches the S! enumeration is replaced by structured + sampled
+# candidates. Automorphism folding has its own cap (switch_automorphisms' `budget`).
 _EXACT_SWITCH_LIMIT = 8
 _MAX_CANDIDATES_MID = 200000   # cap for the 8 < S <= ~11 tier
 _MID_SWITCH_LIMIT = 11
@@ -278,10 +255,7 @@ def switch_necklaces(num_switches, adj, dist, max_results=8):
             seen_canon.add(c)
             candidates.append(p)
     else:
-        # Heuristic shortlist: structured "obviously good" candidates plus
-        # random sampling. Not exhaustive above this point, and that's an
-        # explicit, honest trade-off -- the real arbiter is the actual
-        # booksim_flowtest run on whatever gets shortlisted here.
+        # Heuristic shortlist: structured candidates plus random sampling; not exhaustive.
         import random
         rng = random.Random(0)
         candidates = [_greedy_tour(num_switches, dist), tuple(range(num_switches))]
@@ -289,8 +263,7 @@ def switch_necklaces(num_switches, adj, dist, max_results=8):
             perm = list(range(num_switches))
             rng.shuffle(perm)
             candidates.append(tuple(perm))
-        # de-dup cheaply (ring rotation/reflection only -- automorphism
-        # folding is skipped here since we're not exhaustive anyway)
+        # de-dup by ring rotation/reflection only
         seen_canon = set()
         deduped = []
         for p in candidates:
@@ -312,11 +285,9 @@ def necklace_to_order(necklace, gpu_by_switch):
     return order
 
 
-# ---------------------------------------------------------------------------
 # Binomial tree placement: recursively bisect the switch set to minimize
 # inter-switch edges crossing the cut, so binomial-tree partners at small
 # `dist` land within the same half.
-# ---------------------------------------------------------------------------
 
 _MAX_BISECT_SWITCHES = 14
 
@@ -355,10 +326,6 @@ def _bisect_order(switches, adj, gpu_by_switch):
     return _bisect_order(a, adj, gpu_by_switch) + _bisect_order(b, adj, gpu_by_switch)
 
 
-# ---------------------------------------------------------------------------
-# Public entry point
-# ---------------------------------------------------------------------------
-
 RING_LIKE_ALGOS = {"ring", "hier_ring", "allgather", "reducescatter"}
 
 
@@ -373,11 +340,8 @@ def search(topology_path, algo, candidates=8):
     identity = ",".join(str(i) for i in range(n_gpus))
 
     if algo == "alltoall":
-        # Placement-insensitive on the vertex-transitive family shapes in
-        # scope here -- every rank talks to every other rank in equal
-        # volume, so searching this axis wastes sweep budget. Not a
-        # universal truth for an arbitrary non-vertex-transitive custom
-        # topology, but true for every family gen_topology.py builds.
+        # Placement-insensitive on the vertex-transitive families gen_topology.py
+        # builds: every rank talks to every other rank in equal volume.
         return [{"order": identity, "proxy_cost": 0}]
 
     if S <= 1:

@@ -33,8 +33,7 @@ struct Engine::Impl {
 
 namespace {
 
-// Trampolines: FlowTrafficManager's callback type is structurally identical to
-// booksim::FlowCb but nominally distinct, so bridge through a small context.
+// Bridges FlowTrafficManager's callback type to booksim::FlowCb.
 struct CbCtx {
   FlowCb cb;
   void * ctx;
@@ -52,8 +51,7 @@ void RecvTrampoline(FlowTrafficManager::FlowId id, void * user,
   if(g_recv_cb.cb) g_recv_cb.cb((FlowId)id, user, (uint64_t)t, g_recv_cb.ctx);
 }
 
-// Fail loudly on configurations the coupling has not been validated against,
-// rather than producing plausible-looking but wrong numbers.
+// Exits on configurations the engine does not support.
 void CheckInvariants(const BookSimConfig & config) {
   const std::string router = config.GetStr("router");
   if(router != "iq") {
@@ -102,21 +100,18 @@ Engine * Engine::Create(const std::string & config_file,
 
   p->config.ParseFile(config_file);
   for(size_t i = 0; i < overrides.size(); ++i) {
-    // Configuration::ParseString appends the terminating ';' itself; adding one
-    // here produces "key = value;;" and a parse error.
+    // No ';' here: Configuration::ParseString appends it.
     std::ostringstream os;
     os << overrides[i].first << " = " << overrides[i].second;
     p->config.ParseString(os.str());
   }
 
-  // pcie_credits = 1 derives the buffer storage keys from the credits; do it
-  // before anything reads them.
+  // Derives the buffer sizes from the credits; must run before they are read.
   ApplyPcieCreditConfig(p->config);
 
   CheckInvariants(p->config);
 
-  // Must precede Network/TrafficManager construction: both look up
-  // gRoutingFunctionMap, which this populates.
+  // Fills gRoutingFunctionMap, which Network and TrafficManager look up.
   BooksimGlobalInit(p->config);
 
   const int subnets = p->config.GetInt("subnets");
@@ -142,9 +137,7 @@ Engine::~Engine()
 {
   for(size_t i = 0; i < p_->net.size(); ++i) delete p_->net[i];
   delete p_->tm;
-  // Simulate() asserts trafficManager is NULL before constructing one, and
-  // ~TrafficManager deletes gWatchOut without nulling it; clear both so a
-  // second Engine can be created in the same process.
+  // Clear the globals so that a second Engine can be created in this process.
   trafficManager = NULL;
   BooksimGlobalCleanup();
   g_send_cb = CbCtx();
@@ -154,6 +147,8 @@ Engine::~Engine()
 
 int      Engine::NumNodes() const { return p_->net[0]->NumNodes(); }
 uint64_t Engine::Time()     const { return p_->tm->Now(); }
+double   Engine::NsPerCycle() const { return p_->config.GetFloat("ns_per_cycle"); }
+uint64_t Engine::NsToCycles(uint64_t ns) const { return ::NsToCycles((double)ns, NsPerCycle()); }
 bool     Engine::IsIdle()   const { return p_->tm->IsIdle(); }
 void     Engine::Step()           { p_->tm->Step(); }
 void     Engine::AdvanceTo(uint64_t t) { p_->tm->AdvanceTo(t); }
@@ -175,6 +170,18 @@ void Engine::DumpStats(std::ostream & os) const   { p_->tm->WriteStats(os); }
 void Engine::SetFlowCsv(std::ostream * os) { p_->tm->SetFlowCsv(os); }
 void Engine::DumpMultipathStats(std::ostream & os) const { p_->tm->DumpMultipathStats(os); }
 void Engine::DumpPacketStats(std::ostream & os) const { p_->tm->DumpPacketStats(os); }
+void Engine::DumpLinkStats(std::ostream & os, std::ostream * csv) const { p_->tm->DumpLinkStats(os, csv); }
+
+void Engine::LinkCounts(std::vector<LinkCount> & out) const {
+  std::vector<FlowTrafficManager::LinkCount> raw;
+  p_->tm->LinkCounts(raw);
+  out.resize(raw.size());
+  for(size_t i = 0; i < raw.size(); ++i) {
+    out[i].kind = raw[i].kind; out[i].src = raw[i].src; out[i].dst = raw[i].dst;
+    out[i].cpf = raw[i].cpf; out[i].flits = raw[i].flits;
+  }
+}
+uint64_t Engine::TotalLinkFlits() const { return p_->tm->TotalLinkFlits(); }
 bool Engine::PcieCreditsEnabled() const { return p_->tm->PcieCreditsEnabled(); }
 bool Engine::PcieCreditsIdle() const { return p_->tm->PcieCreditsIdle(); }
 

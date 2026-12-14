@@ -28,6 +28,7 @@
 #ifndef _VC_HPP_
 #define _VC_HPP_
 
+#include "globals.hpp"
 #include <deque>
 
 #include "flit.hpp"
@@ -57,16 +58,16 @@ private:
 
   ePrioType _pri_type;
 
-  int _pri;
+  Priority _pri;
 
   int _priority_donation;
 
   bool _watched;
 
-  int _expected_pid;
+  long long _expected_pid;
 
-  int _last_id;
-  int _last_pid;
+  long long _last_id;
+  long long _last_pid;
 
   bool _lookahead_routing;
 
@@ -116,7 +117,7 @@ public:
 
   void UpdatePriority();
  
-  inline int GetPriority( ) const
+  inline Priority GetPriority( ) const
   {
     return _pri;
   }
@@ -127,7 +128,7 @@ public:
     return (int)_buffer.size();
   }
 
-  // Has the front packet's tail arrived, i.e. is the whole packet buffered?
+  // True when the front packet's tail has arrived.
   inline bool FrontPacketBuffered() const
   {
     for(deque<Flit *>::const_iterator i = _buffer.begin(); i != _buffer.end(); ++i) {

@@ -28,6 +28,7 @@
 #ifndef _PACKET_REPLY_INFO_HPP_
 #define _PACKET_REPLY_INFO_HPP_
 
+#include "globals.hpp"
 #include <stack>
 
 #include "flit.hpp"
@@ -37,7 +38,7 @@ class PacketReplyInfo {
 
 public:
   int source;
-  int time;
+  SimTime time;
   bool record;
   Flit::FlitType type;
 

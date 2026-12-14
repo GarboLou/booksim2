@@ -23,32 +23,10 @@ import argparse
 import csv
 import os
 import re
-import subprocess
 import sys
 import tempfile
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-
-CFG = """topology = pcinet;
-network_file = {topo};
-routing_function = min;
-sim_type = flow;
-num_vcs = 4;
-vc_buf_size = 32;
-output_buffer_size = 4;
-flit_bytes = 64;
-pcie_mps = 256;
-pcie_tlp_overhead_bytes = 24;
-max_queued_packets = 8;
-credit_delay = 2;
-routing_delay = 0;
-vc_alloc_delay = 1;
-sw_alloc_delay = 1;
-st_final_delay = 1;
-vc_allocator = islip;
-sw_allocator = islip;
-alloc_iters = 2;
-"""
+from flowtest_util import CFG, run_flowtest, write_case
 
 
 def chain(n):
@@ -64,18 +42,9 @@ router 0 node 2 lat 1
 
 
 def run(args, tmp, name, topo, trace_lines):
-    topo_path = os.path.join(tmp, name + ".txt")
-    cfg_path = os.path.join(tmp, name + ".cfg")
-    trace_path = os.path.join(tmp, name + ".trace")
+    cfg_path, trace_path = write_case(tmp, name, topo, CFG, "\n".join(trace_lines) + "\n")
     csv_path = os.path.join(tmp, name + ".csv")
-    with open(topo_path, "w") as f:
-        f.write(topo)
-    with open(cfg_path, "w") as f:
-        f.write(CFG.format(topo=topo_path))
-    with open(trace_path, "w") as f:
-        f.write("\n".join(trace_lines) + "\n")
-    out = subprocess.run([args.bin, cfg_path, trace_path, "--csv", csv_path],
-                         cwd=ROOT, capture_output=True, text=True, timeout=args.timeout)
+    out = run_flowtest(args.bin, cfg_path, trace_path, ["--csv", csv_path], args.timeout)
     if out.returncode != 0:
         sys.exit("FAIL: %s exited %d\n%s" % (name, out.returncode, out.stdout[-2000:]))
     stats = {}

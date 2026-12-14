@@ -43,12 +43,12 @@ void OutputSet::Clear( )
   _outputs.clear( );
 }
 
-void OutputSet::Add( int output_port, int vc, int pri  )
+void OutputSet::Add( int output_port, int vc, Priority pri  )
 {
   AddRange( output_port, vc, vc, pri );
 }
 
-void OutputSet::AddRange( int output_port, int vc_start, int vc_end, int pri )
+void OutputSet::AddRange( int output_port, int vc_start, int vc_end, Priority pri )
 {
 
   sSetElement s;
@@ -92,7 +92,7 @@ const set<OutputSet::sSetElement> & OutputSet::GetSet() const{
 }
 
 //legacy support, for performance, just use GetSet()
-int OutputSet::GetVC( int output_port, int vc_index, int *pri ) const
+int OutputSet::GetVC( int output_port, int vc_index, Priority *pri ) const
 {
 
   int range;

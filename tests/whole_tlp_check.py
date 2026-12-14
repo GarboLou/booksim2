@@ -2,17 +2,15 @@
 """Whole TLPs on every link (check_whole_tlp).
 
 Real PCIe never splits a TLP on a link. Stock BookSim switches alternate
-flits of different packets on one output (stock hold_switch_for_packet does
-not prevent it); whole_tlp = 1, which utils/vc0_config.py sets with the
-credit model, does. With
-check_whole_tlp = 1 every channel aborts the run if it ever carries a flit of
-one packet while another packet's tail has not crossed yet.
+flits of different packets on one output; whole_tlp = 1, which
+utils/vc0_config.py sets with the credit model, prevents it. With
+check_whole_tlp = 1 every channel aborts the run if it carries a flit of one
+packet before another packet's tail has crossed.
 
   1. The generator writes whole_tlp = 1 with credits, and whole_tlp = 0
-     with --split-tlp or --no-credits. Each switch is written explicitly, so
-     a value already in the base config cannot stay in force: --split-tlp, --no-credits and --fifo applied to an
-     already generated VC0 config give the same whole_tlp setting and the
-     same result as applied to the stock config.
+     with --split-tlp or --no-credits. --split-tlp, --no-credits and --fifo
+     over an already generated VC0 config give the same result as over the
+     stock config.
   2. VC0 configs from the generator never split a TLP: an 8-GPU all-to-all on
      mesh_grid, ring_torus (pinned, loop-free) and dual4B (per_bridge,
      weighted, loop-free), with source_interleave = tlp.
@@ -80,9 +78,7 @@ def main():
         text = gen_vc0("runfiles/simai_mesh_grid.cfg", nocred, ["--no-credits"])
         check(hold not in text and off in text, "generator: --no-credits writes whole_tlp = 0")
 
-        # Each flag over an already generated VC0 config (which has noq = 1,
-        # pcie_credits = 1 and whole_tlp = 1) must give exactly what it gives
-        # over the stock config.
+        # Each flag over an already generated VC0 config must give what it gives over the stock config.
         for flag, whole in (("--split-tlp", "whole_tlp=0"), ("--no-credits", "whole_tlp=0"),
                             ("--fifo", "whole_tlp=1")):
             got = []

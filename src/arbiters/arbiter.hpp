@@ -34,6 +34,7 @@
 #ifndef _ARBITER_HPP_
 #define _ARBITER_HPP_
 
+#include "globals.hpp"
 #include <vector>
 
 #include "module.hpp"
@@ -45,14 +46,14 @@ protected:
   typedef struct { 
     bool valid ;
     int id ;
-    int pri ;
+    Priority pri ;
   } entry_t ;
   
   vector<entry_t> _request ;
   int  _size ;
 
   int  _selected ;
-  int _highest_pri;
+  Priority _highest_pri;
   int _best_input;
 
 public:
@@ -64,14 +65,14 @@ public:
   virtual void PrintState() const = 0 ;
   
   // Register request with arbiter
-  virtual void AddRequest( int input, int id, int pri ) ;
+  virtual void AddRequest( int input, int id, Priority pri ) ;
 
   // Update priority matrix based on last aribtration result
   virtual void UpdateState() = 0 ; 
 
   // Arbitrate amongst requests. Returns winning input and 
   // updates pointers to metadata when valid pointers are passed
-  virtual int Arbitrate( int* id = 0, int* pri = 0 ) ;
+  virtual int Arbitrate( int* id = 0, Priority* pri = 0 ) ;
 
   virtual void Clear();
 

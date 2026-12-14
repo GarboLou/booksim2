@@ -57,7 +57,7 @@ public:
 
   // these are only used by the event router
   bool head, tail;
-  int  id;
+  long long id;
 
   void Reset();
   

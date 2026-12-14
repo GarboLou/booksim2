@@ -26,22 +26,18 @@
  SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
-/* pcinet
- *
- * Network setup file format:
+/* pcinet topology file format
  *
  * Node attachments:
  * router <r_id> node <n_id> [port_type <upstream|downstream|ntb>] [domain <d_id>] [lat <l>]
- * Example:
- * router 0 node 0 port_type downstream domain 0 lat 1
  *
  * Router-to-router links:
  * router <src_r> router <dst_r> [port_type <upstream|downstream|ntb>] [link_type <transparent|nontransparent>] [domain <d_id>] [lat <l>]
- * Example:
- * router 0 router 1 port_type downstream link_type transparent lat 2
- * router 0 router 2 port_type ntb link_type nontransparent lat 5
  *
- * Also supports backward-compatible simple anynet format:
+ * port_type is a label only. Routing takes the bridge kind from link_type and
+ * the tree direction from pcinet_domain_roots.
+ *
+ * The simple anynet format also works:
  * router 0 node 0 node 1 5
  * router 0 router 1 10 router 2
  */
@@ -56,16 +52,17 @@
 #include <iostream>
 #include <cctype>
 
-// Global pointer to the multipath routing table [router_id][dest_node] = vector<int> candidate ports
+// [router][dest node] -> candidate output ports, for the routing functions.
 static vector<map<int, vector<int> > >* global_pcinet_routing_table = NULL;
-// The network itself, for the VC distance classes. BookSim runs one network
-// per process, the same assumption the routing-table pointer already makes.
+// The network, for the VC distance classes. Assumes one network per process.
 static const PCINet * global_pcinet = NULL;
 
 PCINet::PCINet( const Configuration &config, const string & name )
   : Network( config, name ), vc_classes(1), loopfree(false),
     num_router_channels(0), max_paths_per_pair(0), per_bridge_paths(false),
-    cross_first(false), nonminimal_paths(false), lf_verify(NULL) {
+    cross_first(false), cross_last(false), updown(false), updown_root(0), cross_once(false),
+    route_hop_cost(0), nonminimal_paths(false), table_nonminimal(false), lf_verify(NULL),
+    path_stretch(-1) {
 
   router_list.resize(2);
   _ComputeSize( config );
@@ -88,12 +85,16 @@ PCINet::~PCINet() {
 }
 
 void PCINet::_ComputeSize( const Configuration &config ) {
-  // Unit system: one flit is flit_bytes bytes and one cycle is one ns, so a
-  // link running at N bytes/ns costs flit_bytes/N cycles per flit. With the
-  // defaults (64 B, 1 ns) PCIe Gen5 x16 comes out at 1 flit/cycle.
+  // One flit is flit_bytes bytes and one cycle is ns_per_cycle ns, so a link
+  // at N bytes/ns costs flit_bytes / (N * ns_per_cycle) cycles per flit.
   flit_bytes = config.GetInt("flit_bytes");
   if(flit_bytes <= 0) {
     cout << "PCINet: flit_bytes must be positive" << endl;
+    exit(-1);
+  }
+  ns_per_cycle = config.GetFloat("ns_per_cycle");
+  if(!(ns_per_cycle > 0.0)) {
+    cout << "PCINet: ns_per_cycle must be positive" << endl;
     exit(-1);
   }
 
@@ -146,13 +147,78 @@ void PCINet::_ComputeSize( const Configuration &config ) {
 }
 
 void PCINet::_BuildNet( const Configuration &config ) {
-  // A fixed switch delay on every data channel into a switch, but not on its
-  // credit channel: it then sits once in the upstream credit loop, as a real
-  // switch's forwarding delay does. Routing still weighs links by `lat` only.
+  // The switch delay goes on every data channel into a switch but not on its
+  // credit channel, so it sits once in the upstream credit loop. Routes are
+  // weighed by `lat` plus this delay per hop.
   const int switch_latency = config.GetInt("pcinet_switch_latency");
+  route_hop_cost = switch_latency;
+  if(config.GetInt("pcinet_route_hop_cost") >= 0) {
+    route_hop_cost = config.GetInt("pcinet_route_hop_cost");
+  }
   if(switch_latency < 0) {
     cout << "PCINet: pcinet_switch_latency must be non-negative" << endl;
     exit(-1);
+  }
+
+  // pcinet_root_latency: the delay of a data channel into a root complex.
+  const int root_latency = config.GetInt("pcinet_root_latency");
+  vector<int> into_latency(_size, switch_latency);   // [router] traversal delay on its input channels
+  if(root_latency >= 0) {
+    const vector<int> roots = config.GetIntArray("pcinet_domain_roots");
+    if(roots.empty() || (roots.size() == 1 && roots[0] < 0)) {
+      cout << "PCINet: pcinet_root_latency needs pcinet_domain_roots" << endl;
+      exit(-1);
+    }
+    for(size_t i = 0; i < roots.size(); ++i) {
+      if(roots[i] < 0 || roots[i] >= _size) {
+        cout << "PCINet: pcinet_domain_roots names router " << roots[i]
+             << ", which this topology does not have" << endl;
+        exit(-1);
+      }
+      into_latency[roots[i]] = root_latency;
+    }
+    if(config.GetInt("pcinet_route_hop_cost") < 0) {   // routes are weighed by delay: count the root's
+      for(map<int, map<int, PCIeLinkInfo> >::iterator ri = router_list[1].begin(); ri != router_list[1].end(); ++ri) {
+        for(map<int, PCIeLinkInfo>::iterator li = ri->second.begin(); li != ri->second.end(); ++li) {
+          li->second.hop_extra = into_latency[li->first] - switch_latency;
+        }
+      }
+    }
+    cout << "PCINet: pcinet_root_latency = " << root_latency << " on the channels into " << roots.size()
+         << " root complex(es); other routers " << switch_latency << endl;
+  }
+
+  // pcinet_route_rank: fixed route weights per kind of link.
+  const string route_rank = config.GetStr("pcinet_route_rank");
+  if(route_rank != "delay" && route_rank != "ntb_first" && route_rank != "root_first") {
+    cout << "PCINet: pcinet_route_rank must be delay, ntb_first or root_first (got " << route_rank << ")" << endl;
+    exit(-1);
+  }
+  if(route_rank != "delay") {
+    const bool ntb_first = (route_rank == "ntb_first");
+    const int w_switch = 2, w_root = ntb_first ? 155 : 2, w_ntb = ntb_first ? 21 : 20, w_upi = 30;
+    vector<char> is_root(_size, 0);
+    const vector<int> roots = config.GetIntArray("pcinet_domain_roots");
+    for(size_t i = 0; i < roots.size(); ++i) {
+      if(roots[i] >= 0 && roots[i] < _size) is_root[roots[i]] = 1;
+    }
+    int n_kind[4] = {0, 0, 0, 0};
+    for(map<int, map<int, PCIeLinkInfo> >::iterator ri = router_list[1].begin(); ri != router_list[1].end(); ++ri) {
+      for(map<int, PCIeLinkInfo>::iterator li = ri->second.begin(); li != ri->second.end(); ++li) {
+        const int ends = is_root[ri->first] + is_root[li->first];
+        int kind;                                   // 0 switch, 1 NTB, 2 inter-socket, 3 root port
+        if(li->second.link_type == LINK_NON_TRANSPARENT) kind = 1;
+        else if(ends == 2) kind = 2;
+        else if(ends == 1) kind = 3;
+        else kind = 0;
+        li->second.route_weight = (kind == 0) ? w_switch : (kind == 1) ? w_ntb : (kind == 2) ? w_upi : w_root;
+        li->second.hop_extra = 0;                   // the root complex's delay is not part of the ranking
+        ++n_kind[kind];
+      }
+    }
+    cout << "PCINet: pcinet_route_rank = " << route_rank << ": route weights switch " << w_switch << ", NTB " << w_ntb
+         << ", inter-socket " << w_upi << ", root port " << w_root << " (link directions: " << n_kind[0] << " switch, "
+         << n_kind[1] << " NTB, " << n_kind[2] << " inter-socket, " << n_kind[3] << " root port)" << endl;
   }
 
   int * outport = (int*)malloc(sizeof(int)*_size);
@@ -177,7 +243,7 @@ void PCINet::_BuildNet( const Configuration &config ) {
       cout << "\t connected to node " << link << " at outport " << nniter->second.port
            << " lat " << nniter->second.latency << endl;
       
-      _inject[link]->SetLatency(nniter->second.latency + switch_latency);
+      _inject[link]->SetLatency(nniter->second.latency + into_latency[node]);
       _inject_cred[link]->SetLatency(nniter->second.latency);
       _eject[link]->SetLatency(nniter->second.latency);
       _eject_cred[link]->SetLatency(nniter->second.latency);
@@ -206,23 +272,34 @@ void PCINet::_BuildNet( const Configuration &config ) {
            << " at outport " << rriter->second.port
            << " lat " << rriter->second.latency << endl;
 
-      _chan[link]->SetLatency(rriter->second.latency + switch_latency);
+      _chan[link]->SetLatency(rriter->second.latency + into_latency[other_node]);
       _chan_cred[link]->SetLatency(rriter->second.latency);
       _chan[link]->SetCyclesPerFlit(rriter->second.cycles_per_flit);
 
       _routers[node]->AddOutputChannel( _chan[link], _chan_cred[link] );
       _routers[other_node]->AddInputChannel( _chan[link], _chan_cred[link] );
+
+      if(rriter->second.credits.Any()) {
+        // This link direction has its own credit pools: rebuild the sender's
+        // credit state and the receiver's input storage from a configuration
+        // copy that carries them. Every other port keeps the global pools.
+        ostringstream where;
+        where << "link router " << node << " -> router " << other_node;
+        Configuration port_config = config;
+        ApplyPcieLinkCredits(port_config, rriter->second.credits, where.str());
+        _routers[node]->SetOutputPcieCredits(rriter->second.port, port_config);
+        _routers[other_node]->SetInputStorage(_routers[other_node]->NumInputChannels() - 1,
+                                              port_config);
+      }
       channel_count++;
     }
   }
 
   free(outport);
 
-  // A rate-limited output channel makes flits queue in IQRouter::_output_buffer.
-  // With output_buffer_size == -1 (the default) all four backpressure checks in
-  // iq_router.cpp are disabled, so that queue grows until the downstream VC
-  // credit pool runs dry: throughput still looks right but latency is silently
-  // wrong. Require a finite buffer whenever any link is derated.
+  // A rate-limited channel makes flits queue in IQRouter::_output_buffer. With
+  // output_buffer_size == -1 that queue has no backpressure and latency is
+  // silently wrong, so a derated link needs a finite buffer.
   bool derated = false;
   for(int lt = 0; lt < 2 && !derated; ++lt) {
     for(map<int, map<int, PCIeLinkInfo> >::iterator ri = router_list[lt].begin();
@@ -241,6 +318,21 @@ void PCINet::_BuildNet( const Configuration &config ) {
     exit(-1);
   }
 
+  path_stretch = config.GetInt("pcinet_path_stretch");
+  {
+    const vector<int> inert = config.GetIntArray("pcinet_inert_nodes");
+    inert_nodes.insert(inert.begin(), inert.end());
+    for(set<int>::const_iterator it = inert_nodes.begin(); it != inert_nodes.end(); ++it) {
+      if(!node_list.count(*it)) {
+        cout << "PCINet: pcinet_inert_nodes: node " << *it << " is not in the topology" << endl;
+        exit(-1);
+      }
+    }
+    if(!inert_nodes.empty()) {
+      cout << "PCINet: " << inert_nodes.size() << " inert node(s) (pcinet_inert_nodes), first "
+           << *inert_nodes.begin() << ": not path endpoints" << endl;
+    }
+  }
   max_paths_per_pair = config.GetInt("max_paths_per_pair");
   if(max_paths_per_pair < 1) {
     cout << "PCINet: max_paths_per_pair must be at least 1" << endl;
@@ -263,21 +355,47 @@ void PCINet::_BuildNet( const Configuration &config ) {
   }
 
   const string tiebreak = config.GetStr("pcinet_min_tiebreak");
-  if(tiebreak == "cross_first") {
-    cross_first = true;
-    if(config.GetStr("routing_function") != "min") {
-      cout << "PCINet: pcinet_min_tiebreak = cross_first orders the candidates "
+  if(tiebreak == "cross_first" || tiebreak == "cross_last") {
+    cross_first = (tiebreak == "cross_first");
+    cross_last = (tiebreak == "cross_last");
+    if(config.GetStr("routing_function") != "min" &&
+       !(config.GetStr("routing_function") == "pinned" && config.GetStr("pcinet_pinned_first") == "min_route")) {
+      cout << "PCINet: pcinet_min_tiebreak = " << tiebreak << " orders the candidates "
            << "routing_function = min chooses from (got "
            << config.GetStr("routing_function") << ")" << endl;
       exit(-1);
     }
   } else if(tiebreak != "port") {
-    cout << "PCINet: pcinet_min_tiebreak must be port or cross_first (got "
+    cout << "PCINet: pcinet_min_tiebreak must be port, cross_first or cross_last (got "
          << tiebreak << ")" << endl;
     exit(-1);
   }
 
-  buildRoutingTable();
+  const string first = config.GetStr("pcinet_pinned_first");
+  if(first != "enumeration" && first != "min_route") {
+    cout << "PCINet: pcinet_pinned_first must be enumeration or min_route (got " << first << ")" << endl;
+    exit(-1);
+  }
+  pinned_first_min = (first == "min_route");
+
+  const string filter = config.GetStr("pcinet_route_filter");
+  if(filter == "updown") {
+    updown = true;
+    updown_root = config.GetInt("pcinet_updown_root");
+    if(router_list[1].find(updown_root) == router_list[1].end()) {
+      cout << "PCINet: pcinet_updown_root = " << updown_root
+           << " is not a router of this topology" << endl;
+      exit(-1);
+    }
+  } else if(filter == "cross_once") {
+    cross_once = true;
+  } else if(filter != "none") {
+    cout << "PCINet: pcinet_route_filter must be none, updown or cross_once (got "
+         << filter << ")" << endl;
+    exit(-1);
+  }
+
+  buildRoutingTable(config);
   setupDeadlockAvoidance(config);
 }
 
@@ -374,10 +492,8 @@ void adaptive_pcinet( const Router *r, const Flit *f, int in_channel,
     if (cand.size() == 1) {
       out_port = cand[0];
     } else {
-      // Pick the least congested candidate. Router::GetUsedCredit() returns the
-      // downstream buffer's occupancy (iq_router.cpp: dest_buf->Occupancy()),
-      // i.e. credits consumed -- so the least congested port is the minimum.
-      // Taking the maximum here steered every packet at the most backed-up port.
+      // GetUsedCredit() is the downstream buffer's occupancy, so the least
+      // congested candidate is the minimum.
       int min_used = numeric_limits<int>::max();
       int best_port = cand[0];
       for (size_t i = 0; i < cand.size(); ++i) {
@@ -415,6 +531,32 @@ const PCIePath & PCINet::GetPath( int src_node, int dst_node, int key ) const {
   return P[key % P.size()];
 }
 
+const PCIePath & PCINet::GetReversePath( int src_node, int dst_node, int key ) const {
+  const int s = node_router[src_node], t = node_router[dst_node];
+  const vector<PCIePath> & fwd = paths[t][s];
+  if(fwd.empty() || key < 0) {
+    cout << "PCINet: no path from node " << dst_node << " to node " << src_node
+         << " to reverse (key " << key << ")" << endl;
+    exit(-1);
+  }
+  vector<PCIePath> & rev = reverse_paths[make_pair(s, t)];
+  if(rev.empty()) {
+    rev.resize(fwd.size());
+    for(size_t k = 0; k < fwd.size(); ++k) {
+      PCIePath & p = rev[k];
+      p.routers.assign(fwd[k].routers.rbegin(), fwd[k].routers.rend());
+      for(size_t i = 0; i + 1 < p.routers.size(); ++i) {
+        // One link per router pair, so the port back is the one that leads to
+        // the previous router of the forward path.
+        const map<int, PCIeLinkInfo> & links = router_list[1].find(p.routers[i])->second;
+        p.ports.push_back(links.find(p.routers[i+1])->second.port);
+      }
+      finishPath(s, t, p);
+    }
+  }
+  return rev[key % rev.size()];
+}
+
 int PCINet::PinnedOutputPort( int r, const Flit * f ) const {
   if(f->path_key < 0) {
     cout << "PCINet: routing_function = pinned needs every packet to carry a "
@@ -422,7 +564,8 @@ int PCINet::PinnedOutputPort( int r, const Flit * f ) const {
          << "assigns; packet " << f->pid << " has none." << endl;
     exit(-1);
   }
-  const PCIePath & p = GetPath(f->src, f->dest, f->path_key);
+  const PCIePath & p = f->path_reverse ? GetReversePath(f->src, f->dest, f->path_key)
+                                       : GetPath(f->src, f->dest, f->path_key);
   for(size_t i = 0; i < p.routers.size(); ++i) {
     if(p.routers[i] == r) {
       // A pass-through: the packet reaches r from routers[i-1] and leaves
@@ -437,8 +580,6 @@ int PCINet::PinnedOutputPort( int r, const Flit * f ) const {
       return (i < p.ports.size()) ? p.ports[i] : node_port[f->dest];
     }
   }
-  // A hard check rather than assert(): an embedding build may define NDEBUG,
-  // and a packet off its pinned path would silently corrupt every result.
   cout << "PCINet: path-consistency violation: packet " << f->pid << " ("
        << f->src << "->" << f->dest << ", key " << f->path_key
        << ") is at router " << r << ", which is not on its path [";
@@ -450,7 +591,7 @@ int PCINet::PinnedOutputPort( int r, const Flit * f ) const {
   return -1;
 }
 
-void PCINet::buildRoutingTable() {
+void PCINet::buildRoutingTable( const Configuration &config ) {
   cout << "========================== PCINet Routing Table Generation =====================\n";
 
   // Port maps for the routing functions. Ports were assigned in _BuildNet.
@@ -481,14 +622,324 @@ void PCINet::buildRoutingTable() {
   }
 
   computeDistances();
+  router_dom.assign(_size, 0);
+  for(int r = 0; r < _size; ++r) {
+    map<int, int>::const_iterator di = router_domain.find(r);
+    if(di != router_domain.end()) router_dom[r] = di->second;
+  }
+  if(updown) computeUpDownLevels();
+  if(cross_once) computeTreeLevels(config);
 
   routing_table.resize(_size);
   for(int i = 0; i < _size; i++) {
     route(i);
   }
+  if(updown) applyUpDownToTable();
+  if(cross_once) applyCrossOnceToTable();
   enumeratePaths();
   global_pcinet_routing_table = &routing_table;
   global_pcinet = this;
+}
+
+// Hop count from the root over router-to-router links. An unreachable router
+// keeps level -1 and every hop at it counts as down.
+void PCINet::computeUpDownLevels() {
+  updown_level.assign(_size, -1);
+  updown_level[updown_root] = 0;
+  list<int> frontier(1, updown_root);
+  while(!frontier.empty()) {
+    int r = frontier.front();
+    frontier.pop_front();
+    const map<int, PCIeLinkInfo> & nbrs = router_list[1].find(r)->second;
+    for(map<int, PCIeLinkInfo>::const_iterator li = nbrs.begin(); li != nbrs.end(); ++li) {
+      if(updown_level[li->first] < 0) {
+        updown_level[li->first] = updown_level[r] + 1;
+        frontier.push_back(li->first);
+      }
+    }
+  }
+  int deepest = 0;
+  for(int r = 0; r < _size; ++r) deepest = max(deepest, updown_level[r]);
+  cout << "PCINet: up*/down* routes rooted at router " << updown_root
+       << " (" << deepest + 1 << " levels)" << endl;
+}
+
+// Up: toward the root, or to a lower router id on the same level.
+bool PCINet::upHop( int r, int n ) const {
+  if(updown_level[n] != updown_level[r]) return updown_level[n] < updown_level[r];
+  return n < r;
+}
+
+// Valid when no up hop follows a down hop.
+bool PCINet::pathIsUpDown( const vector<int> & routers ) const {
+  bool descended = false;
+  for(size_t i = 1; i < routers.size(); ++i) {
+    if(upHop(routers[i-1], routers[i])) {
+      if(descended) return false;
+    } else {
+      descended = true;
+    }
+  }
+  return true;
+}
+
+// Shared tail of the route filters: at every router, the filter's chosen port
+// toward `dest` (attached to router t) moves to the front of the candidate
+// list; a router no valid route reaches keeps its list and is counted.
+void PCINet::promoteChoices( int dest, int t, const vector<int> & choice, FilterCounts & n ) {
+  const int inf = numeric_limits<int>::max();
+  for(int r = 0; r < _size; ++r) {
+    if(r == t || router_dist[r][t] == inf) continue;
+    map<int, vector<int> >::iterator ci = routing_table[r].find(dest);
+    if(ci == routing_table[r].end()) continue;
+    vector<int> & cand = ci->second;
+    if(choice[r] < 0) { ++n.unreachable; continue; }
+    if(cand[0] == choice[r]) continue;
+    ++n.changed;
+    vector<int> ordered(1, choice[r]);
+    bool was_candidate = false;
+    for(size_t p = 0; p < cand.size(); ++p) {
+      if(cand[p] == choice[r]) was_candidate = true;
+      else ordered.push_back(cand[p]);
+    }
+    if(!was_candidate) ++n.longer;
+    cand = ordered;
+  }
+}
+
+void PCINet::reportFilter( const char * name, const FilterCounts & n ) const {
+  cout << "PCINet: " << name << " filter on min: " << n.changed
+       << " (router, destination) next hops changed, " << n.longer
+       << " of them to a route longer than the shortest";
+  if(n.unreachable > 0) {
+    cout << "; " << n.unreachable << " have no " << name << " route and keep their first candidate";
+  }
+  cout << endl;
+}
+
+// Gives every router the cheapest valid memoryless route per destination
+// (Dijkstra over all router-to-router links). A route is valid when its next
+// hop is a down hop to a router whose route only descends, or an up hop to a
+// router with a valid route. It may be longer than the shortest path.
+void PCINet::applyUpDownToTable() {
+  const int inf = numeric_limits<int>::max();
+  FilterCounts counts;
+  for(map<int, int>::const_iterator ni = node_list.begin(); ni != node_list.end(); ++ni) {
+    const int dest = ni->first, t = ni->second;
+    vector<int> cost(_size, inf), choice(_size, -1);
+    vector<bool> down_only(_size, false), settled(_size, false);
+    cost[t] = 0;
+    down_only[t] = true;
+    for(;;) {
+      int r = -1;
+      for(int i = 0; i < _size; ++i) {
+        if(!settled[i] && cost[i] != inf && (r < 0 || cost[i] < cost[r])) r = i;
+      }
+      if(r < 0) break;
+      settled[r] = true;
+      // Relax every router q with a link into r.
+      for(int q = 0; q < _size; ++q) {
+        if(settled[q] || q == t) continue;
+        map<int, PCIeLinkInfo>::const_iterator li = router_list[1].find(q)->second.find(r);
+        if(li == router_list[1].find(q)->second.end()) continue;
+        const bool up = upHop(q, r);
+        if(!up && !down_only[r]) continue;   // a descent must stay a descent
+        const int c = hopCost(li->second) + cost[r];
+        if(c < cost[q]) {
+          cost[q] = c;
+          choice[q] = li->second.port;
+          down_only[q] = !up;
+        }
+      }
+    }
+    promoteChoices(dest, t, choice, counts);
+  }
+  if(counts.longer > 0) table_nonminimal = true;
+  reportFilter("up*/down*", counts);
+}
+
+// Hop classes for cross_once. Each socket's root complex roots a tree over
+// the transparent links (pcinet_domain_roots, one router per domain, required).
+enum CrossOnceHop { HOP_UP = 0, HOP_LATERAL, HOP_CROSS, HOP_DOWN };
+
+void PCINet::computeTreeLevels( const Configuration &config ) {
+  int domains = 0;
+  for(int r = 0; r < _size; ++r) domains = max(domains, router_dom[r] + 1);
+  domain_root.assign(domains, -1);
+  const vector<int> roots = config.GetIntArray("pcinet_domain_roots");
+  const bool roots_given = !(roots.empty() || (roots.size() == 1 && roots[0] < 0));
+  if(!roots_given) {
+    cout << "PCINet: pcinet_route_filter = cross_once needs pcinet_domain_roots = {r0,r1,...}, "
+         << "the root complex router of each domain" << endl;
+    exit(-1);
+  }
+  for(size_t i = 0; i < roots.size(); ++i) {
+    const int r = roots[i];
+    if(r < 0 || r >= _size) {
+      cout << "PCINet: pcinet_domain_roots names router " << r
+           << ", which this topology does not have" << endl;
+      exit(-1);
+    }
+    if(domain_root[router_dom[r]] >= 0) {
+      cout << "PCINet: pcinet_domain_roots names two routers in domain "
+           << router_dom[r] << endl;
+      exit(-1);
+    }
+    domain_root[router_dom[r]] = r;
+  }
+  for(int r = 0; r < _size; ++r) {
+    if(domain_root[router_dom[r]] < 0) {
+      cout << "PCINet: pcinet_domain_roots names no router of domain " << router_dom[r]
+           << " (router " << r << " is in it); cross_once needs one root per domain" << endl;
+      exit(-1);
+    }
+  }
+  const int unset = numeric_limits<int>::min();
+  tree_level.assign(_size, unset);
+  for(int d = 0; d < domains; ++d) {
+    if(domain_root[d] < 0) continue;
+    tree_level[domain_root[d]] = 0;
+    list<int> frontier(1, domain_root[d]);
+    while(!frontier.empty()) {
+      const int r = frontier.front();
+      frontier.pop_front();
+      const map<int, PCIeLinkInfo> & nbrs = router_list[1].find(r)->second;
+      for(map<int, PCIeLinkInfo>::const_iterator li = nbrs.begin(); li != nbrs.end(); ++li) {
+        const int n = li->first;
+        if(router_dom[n] != d || li->second.link_type != LINK_TRANSPARENT || tree_level[n] != unset) continue;
+        tree_level[n] = tree_level[r] + 1;
+        frontier.push_back(n);
+      }
+    }
+  }
+  // A switch that only NTBs reach (an NTB spine over a socket's switches)
+  // sits one level above the highest switch it joins, so hops to it climb
+  // and hops from it descend. Repeat until every router has a level.
+  for(bool progress = true; progress;) {
+    progress = false;
+    for(int r = 0; r < _size; ++r) {
+      if(tree_level[r] != unset) continue;
+      int above = numeric_limits<int>::max();
+      const map<int, PCIeLinkInfo> & nbrs = router_list[1].find(r)->second;
+      for(map<int, PCIeLinkInfo>::const_iterator li = nbrs.begin(); li != nbrs.end(); ++li) {
+        if(router_dom[li->first] == router_dom[r] && tree_level[li->first] != unset) {
+          above = min(above, tree_level[li->first]);
+        }
+      }
+      if(above != numeric_limits<int>::max()) {
+        tree_level[r] = above - 1;
+        progress = true;
+      }
+    }
+  }
+  cout << "PCINet: cross_once routes; socket roots:";
+  for(int d = 0; d < domains; ++d) cout << " domain " << d << " -> router " << domain_root[d];
+  cout << endl;
+  for(int r = 0; r < _size; ++r) {
+    if(tree_level[r] == unset) {
+      cout << "PCINet: cross_once: router " << r << " has no link into its domain's tree "
+           << "(root router " << domain_root[router_dom[r]] << ")" << endl;
+      exit(-1);
+    }
+  }
+}
+
+// Inside a socket a hop climbs or descends by tree level; a same-level NTB
+// (a ring or mesh over one level of switches) is lateral. An NTB to a switch
+// on another level, such as a spine, climbs or descends like a tree link.
+int PCINet::hopClass( int r, int n ) const {
+  if(router_dom[r] != router_dom[n]) return HOP_CROSS;
+  if(tree_level[n] == tree_level[r]) return HOP_LATERAL;
+  return tree_level[n] < tree_level[r] ? HOP_UP : HOP_DOWN;
+}
+
+// U* L* D* X? D*: climb, then sideways with the router ids running one way,
+// then down inside the own socket, at most one crossing, then only down.
+bool PCINet::pathIsCrossOnce( const vector<int> & routers ) const {
+  int phase = 0;           // 0 climbing, 1 lateral, 2 descending before the crossing, 3 crossed
+  int lateral_dir = 0;
+  for(size_t i = 1; i < routers.size(); ++i) {
+    const int r = routers[i-1], n = routers[i];
+    switch(hopClass(r, n)) {
+    case HOP_UP:
+      if(phase > 0) return false;
+      break;
+    case HOP_LATERAL: {
+      if(phase > 1) return false;
+      const int dir = (n > r) ? 1 : -1;
+      if(lateral_dir != 0 && dir != lateral_dir) return false;
+      lateral_dir = dir;
+      phase = 1;
+      break;
+    }
+    case HOP_CROSS:
+      if(phase > 2) return false;
+      phase = 3;
+      break;
+    default:
+      if(phase < 2) phase = 2;
+    }
+  }
+  return true;
+}
+
+// Memoryless cross_once routes per destination, as applyUpDownToTable does
+// for up*/down*. Each settled router carries the shape its route starts with,
+// which decides the hops that may come before it (U* L* D* X? D*).
+void PCINet::applyCrossOnceToTable() {
+  enum Shape { SH_NONE = 0, SH_UP, SH_LAT_INC, SH_LAT_DEC, SH_PRE_DOWN, SH_DOWN, SH_CROSSED };
+  const int inf = numeric_limits<int>::max();
+  FilterCounts counts;
+  for(map<int, int>::const_iterator ni = node_list.begin(); ni != node_list.end(); ++ni) {
+    const int dest = ni->first, t = ni->second;
+    vector<int> cost(_size, inf), choice(_size, -1), shape(_size, SH_NONE);
+    vector<bool> settled(_size, false);
+    cost[t] = 0;
+    shape[t] = SH_DOWN;
+    for(;;) {
+      int r = -1;
+      for(int i = 0; i < _size; ++i) {
+        if(!settled[i] && cost[i] != inf && (r < 0 || cost[i] < cost[r])) r = i;
+      }
+      if(r < 0) break;
+      settled[r] = true;
+      for(int q = 0; q < _size; ++q) {
+        if(settled[q] || q == t) continue;
+        const map<int, PCIeLinkInfo> & nbrs = router_list[1].find(q)->second;
+        map<int, PCIeLinkInfo>::const_iterator li = nbrs.find(r);
+        if(li == nbrs.end()) continue;
+        const int sr = shape[r];
+        int next_shape;
+        switch(hopClass(q, r)) {
+        case HOP_UP:
+          next_shape = SH_UP;
+          break;
+        case HOP_LATERAL: {
+          const int want = (r > q) ? SH_LAT_INC : SH_LAT_DEC;
+          if(sr != want && sr != SH_PRE_DOWN && sr != SH_DOWN && sr != SH_CROSSED) continue;
+          next_shape = want;
+          break;
+        }
+        case HOP_CROSS:
+          if(sr != SH_DOWN) continue;
+          next_shape = SH_CROSSED;
+          break;
+        default:
+          if(sr != SH_PRE_DOWN && sr != SH_DOWN && sr != SH_CROSSED) continue;
+          next_shape = (sr == SH_DOWN) ? SH_DOWN : SH_PRE_DOWN;
+        }
+        const int c = hopCost(li->second) + cost[r];
+        if(c < cost[q]) {
+          cost[q] = c;
+          choice[q] = li->second.port;
+          shape[q] = next_shape;
+        }
+      }
+    }
+    promoteChoices(dest, t, choice, counts);
+  }
+  if(counts.longer > 0) table_nonminimal = true;
+  reportFilter("cross_once", counts);
 }
 
 // Depth-first over next hops that stay on a shortest path to t, in
@@ -510,7 +961,7 @@ void PCINet::enumerateFrom( int r, int t, PCIePath & cur, vector<PCIePath> & out
     int n = li->first;
     if(domain >= 0 && router_dom[n] != domain) continue;
     if(dist[n][t] == numeric_limits<int>::max() ||
-       li->second.latency + dist[n][t] != dist[r][t]) {
+       hopCost(li->second) + dist[n][t] != dist[r][t]) {
       continue;
     }
     cur.ports.push_back(li->second.port);
@@ -522,25 +973,30 @@ void PCINet::enumerateFrom( int r, int t, PCIePath & cur, vector<PCIePath> & out
   }
 }
 
-// Only between routers that have nodes attached: no packet starts or ends
-// anywhere else, and paths between, say, two spines would add pass-throughs
-// no packet can make -- enough to make an acyclic spine-leaf look cyclic.
+bool PCINet::hasEndpoint( int r ) const {
+  map<int, map<int, PCIeLinkInfo> >::const_iterator nl = router_list[0].find(r);
+  if(nl == router_list[0].end()) return false;
+  for(map<int, PCIeLinkInfo>::const_iterator it = nl->second.begin(); it != nl->second.end(); ++it) {
+    if(!inert_nodes.count(it->first)) return true;
+  }
+  return false;
+}
+
+// Only between routers that have nodes attached: paths between other routers
+// would add pass-throughs no packet makes and can make an acyclic fabric look
+// cyclic.
 void PCINet::enumeratePaths() {
   const int inf = numeric_limits<int>::max();
-  router_dom.assign(_size, 0);
-  for(int r = 0; r < _size; ++r) {
-    map<int, int>::const_iterator di = router_domain.find(r);
-    if(di != router_domain.end()) router_dom[r] = di->second;
-  }
   if(per_bridge_paths) computeIntraDomainDistances();
 
   paths.assign(_size, vector<vector<PCIePath> >(_size));
   size_t pairs = 0, total = 0, most = 0, unsupported = 0;
+  size_t updown_dropped = 0, updown_unfiltered = 0;
   pair<int, int> first_unsupported(-1, -1);
   for(int s = 0; s < _size; ++s) {
     for(int t = 0; t < _size; ++t) {
       if(router_dist[s][t] == inf) continue;
-      if(router_list[0][s].empty() || router_list[0][t].empty()) continue;
+      if(!hasEndpoint(s) || !hasEndpoint(t)) continue;
       bool truncated = false;
       if(per_bridge_paths) {
         // The policy holds per pair, with no fallback: a pair that no single
@@ -560,6 +1016,8 @@ void PCINet::enumeratePaths() {
           ++unsupported;
           continue;
         }
+      } else if(path_stretch >= 0 && cross_once) {
+        enumerateCrossOnceAll(s, t, paths[s][t], truncated);
       } else {
         PCIePath cur;
         cur.routers.push_back(s);
@@ -570,10 +1028,26 @@ void PCINet::enumeratePaths() {
              << max_paths_per_pair << " paths; keeping the first "
              << max_paths_per_pair << " (max_paths_per_pair)" << endl;
       }
+      if((updown || cross_once) && !(path_stretch >= 0 && cross_once)) {
+        // Keep the paths the filter allows; a pair with none keeps all of its
+        // paths and is counted, so the sender can still reach it.
+        vector<PCIePath> kept;
+        for(size_t k = 0; k < paths[s][t].size(); ++k) {
+          const vector<int> & rs = paths[s][t][k].routers;
+          if(updown ? pathIsUpDown(rs) : pathIsCrossOnce(rs)) kept.push_back(paths[s][t][k]);
+        }
+        if(kept.empty()) {
+          ++updown_unfiltered;
+        } else {
+          updown_dropped += paths[s][t].size() - kept.size();
+          paths[s][t] = kept;
+        }
+      }
       for(size_t k = 0; k < paths[s][t].size(); ++k) {
         finishPath(s, t, paths[s][t][k]);
         if(!paths[s][t][k].minimal) nonminimal_paths = true;
       }
+      if(pinned_first_min) minRouteFirst(s, t);
       ++pairs;
       total += paths[s][t].size();
       most = max(most, paths[s][t].size());
@@ -586,10 +1060,124 @@ void PCINet::enumeratePaths() {
          << first_unsupported.second << "; pinned flows between their nodes "
          << "are rejected" << endl;
   }
+  if(path_stretch >= 0 && cross_once && !per_bridge_paths) {
+    cout << "PCINet: pcinet_path_stretch = " << path_stretch
+         << ": every cross_once route within that many hops of the shortest one" << endl;
+  }
   cout << "PCINet: enumerated " << total << (per_bridge_paths ? " per-bridge" : " shortest")
        << " paths over " << pairs
        << " router pairs (max " << most << ", mean "
        << (pairs ? (double)total / (double)pairs : 0.0) << " per pair)" << endl;
+  if(updown || cross_once) {
+    cout << "PCINet: " << (updown ? "up*/down*" : "cross_once") << " filter on paths: "
+         << updown_dropped << " dropped";
+    if(updown_unfiltered > 0) {
+      cout << "; " << updown_unfiltered << " router pair(s) have no such "
+           << "shortest path and keep all of theirs";
+    }
+    cout << endl;
+  }
+}
+
+// pcinet_pinned_first = min_route: move the route that routing_function = min
+// takes from s to t to the front of the pair's path set, so key 0 selects it.
+// The set must contain it.
+void PCINet::minRouteFirst( int s, int t ) {
+  vector<PCIePath> & P = paths[s][t];
+  if(s == t || P.size() < 2) return;
+  const int dest = router_list[0][t].begin()->first;      // any node on t: the table is the same for all of them
+  vector<int> routers(1, s);
+  for(int r = s; r != t; ) {
+    map<int, vector<int> >::const_iterator ci = routing_table[r].find(dest);
+    if(ci == routing_table[r].end() || ci->second.empty() || (int)routers.size() > _size) {
+      cout << "PCINet: pcinet_pinned_first = min_route: no min route from router " << s << " to " << t << endl;
+      exit(-1);
+    }
+    r = port_next_router[r][ci->second[0]];
+    routers.push_back(r);
+  }
+  for(size_t k = 0; k < P.size(); ++k) {
+    if(P[k].routers == routers) {
+      rotate(P.begin(), P.begin() + k, P.begin() + k + 1);
+      return;
+    }
+  }
+  cout << "PCINet: pcinet_pinned_first = min_route: the min route from router " << s << " to " << t
+       << " is not in the pair's path set (raise pcinet_path_stretch or max_paths_per_pair)" << endl;
+  exit(-1);
+}
+
+// pcinet_path_stretch: depth-first over simple routes that obey cross_once,
+// neighbors in map order, keeping the routes of exactly `hops` hops. Returns
+// false (truncated) as soon as max_paths_per_pair is exceeded.
+bool PCINet::crossOnceDfs( int t, int hops, PCIePath & cur, vector<bool> & seen,
+                           vector<PCIePath> & out, bool & truncated ) const {
+  const int r = cur.routers.back();
+  if(r == t) {
+    if((int)cur.ports.size() != hops) return true;
+    if((int)out.size() >= max_paths_per_pair) { truncated = true; return false; }
+    out.push_back(cur);
+    return true;
+  }
+  if((int)cur.ports.size() >= hops) return true;
+  const map<int, PCIeLinkInfo> & nbrs = router_list[1].find(r)->second;
+  bool go_on = true;
+  for(map<int, PCIeLinkInfo>::const_iterator li = nbrs.begin(); go_on && li != nbrs.end(); ++li) {
+    const int n = li->first;
+    if(seen[n]) continue;
+    cur.routers.push_back(n);
+    if(pathIsCrossOnce(cur.routers)) {
+      cur.ports.push_back(li->second.port);
+      seen[n] = true;
+      go_on = crossOnceDfs(t, hops, cur, seen, out, truncated);
+      seen[n] = false;
+      cur.ports.pop_back();
+    }
+    cur.routers.pop_back();
+  }
+  return go_on;
+}
+
+// Shortest first (hops), within one length in depth-first order: one search
+// per length, from the shortest length that has a route up to path_stretch
+// hops more, appended in that order until max_paths_per_pair is reached.
+void PCINet::enumerateCrossOnceAll( int s, int t, vector<PCIePath> & out,
+                                    bool & truncated ) const {
+  out.clear();
+  vector<bool> seen(_size, false);
+  seen[s] = true;
+  PCIePath cur;
+  cur.routers.push_back(s);
+  int best = -1;
+  for(int h = 0; h < _size; ++h) {
+    if(!crossOnceDfs(t, h, cur, seen, out, truncated)) return;
+    if(!out.empty()) { best = h; break; }
+  }
+  if(best < 0) return;     // no cross_once route: InjectFlow rejects the pair
+  for(int h = best + 1; h <= best + path_stretch && h < _size; ++h) {
+    if(!crossOnceDfs(t, h, cur, seen, out, truncated)) return;
+  }
+}
+
+int PCINet::PathOccupancy( int src_node, int dst_node, int key ) const {
+  const PCIePath & p = GetPath(src_node, dst_node, key);
+  int used = 0;
+  for(size_t i = 0; i < p.ports.size(); ++i) {
+    used += _routers[p.routers[i]]->GetUsedCredit(p.ports[i]);
+  }
+  return used;
+}
+
+unsigned long long PCINet::PathDrainCost( int src_node, int dst_node, int key,
+                                          const vector<unsigned long long> & pending, bool bottleneck ) const {
+  const PCIePath & p = GetPath(src_node, dst_node, key);
+  unsigned long long cost = 0;
+  for(size_t i = 0; i < p.ports.size(); ++i) {
+    const unsigned long long queued = (unsigned long long)_routers[p.routers[i]]->GetUsedCredit(p.ports[i]);
+    const unsigned long long hop = (queued + pending[p.channels[i]]) * (unsigned long long)p.channel_cpf[i];
+    if(bottleneck) cost = max(cost, hop); else cost += hop;     // the route's worst hop, or all hops added
+  }
+  return cost;
 }
 
 // Turns (pass-throughs), the slowest router-to-router link, and whether the
@@ -606,9 +1194,13 @@ void PCINet::finishPath( int s, int t, PCIePath & p ) const {
   }
   int lat = 0;
   p.bottleneck_cpf = 1;
+  p.channels.clear();
+  p.channel_cpf.clear();
   for(size_t i = 0; i < p.ports.size(); ++i) {
     const PCIeLinkInfo & li = router_list[1].find(p.routers[i])->second.find(p.routers[i+1])->second;
-    lat += li.latency;
+    p.channels.push_back(port_channel[p.routers[i]][p.ports[i]]);
+    p.channel_cpf.push_back(li.cycles_per_flit);
+    lat += hopCost(li);
     p.bottleneck_cpf = max(p.bottleneck_cpf, li.cycles_per_flit);
   }
   p.minimal = (lat == router_dist[s][t]);
@@ -633,7 +1225,7 @@ void PCINet::computeIntraDomainDistances() {
           li != router_list[1][u].end(); ++li) {
         int v = li->first;
         if(router_dom[v] != dom) continue;
-        int nd = d + li->second.latency;
+        int nd = d + hopCost(li->second);
         if(nd < dist[v]) {
           dist[v] = nd;
           pq.push(make_pair(nd, v));
@@ -643,10 +1235,9 @@ void PCINet::computeIntraDomainDistances() {
   }
 }
 
-// s and t in different domains: for each bridge (a -> b) with a in s's domain
-// and b in t's, every shortest route s -> a inside s's domain, the bridge, then
-// every shortest route b -> t inside t's domain. Bridges in order of total
-// latency (ties by router id), so key 0 is the shortest such route.
+// s and t in different domains: for each bridge (a -> b), every shortest route
+// s -> a inside s's domain, the bridge, then every shortest route b -> t inside
+// t's domain. Bridges in order of total latency, so key 0 is the shortest.
 void PCINet::enumerateCrossDomain( int s, int t, vector<PCIePath> & out,
                                    bool & truncated ) const {
   const int inf = numeric_limits<int>::max();
@@ -657,7 +1248,7 @@ void PCINet::enumerateCrossDomain( int s, int t, vector<PCIePath> & out,
     for(map<int, PCIeLinkInfo>::const_iterator li = nbrs.begin(); li != nbrs.end(); ++li) {
       int b = li->first;
       if(router_dom[b] != router_dom[t] || intra_dist[b][t] == inf) continue;
-      bridges.push_back(make_pair(intra_dist[s][a] + li->second.latency + intra_dist[b][t],
+      bridges.push_back(make_pair(intra_dist[s][a] + hopCost(li->second) + intra_dist[b][t],
                                   make_pair(a, b)));
     }
   }
@@ -712,7 +1303,7 @@ void PCINet::computeDistances() {
           iter != router_list[1][u].end();
           iter++) {
         int v = iter->first;
-        int new_dist = dist[u] + iter->second.latency;
+        int new_dist = dist[u] + hopCost(iter->second);
         if(new_dist < dist[v]) {
           dist[v] = new_dist;
           pq.push(make_pair(new_dist, v));
@@ -738,7 +1329,7 @@ void PCINet::computeDistances() {
           li != router_list[1][r].end(); ++li) {
         int n = li->first;
         if(router_dist[n][t] != inf &&
-           li->second.latency + router_dist[n][t] == router_dist[r][t]) {
+           hopCost(li->second) + router_dist[n][t] == router_dist[r][t]) {
           hops_left[r][t] = max(hops_left[r][t], 1 + hops_left[n][t]);
         }
       }
@@ -748,7 +1339,6 @@ void PCINet::computeDistances() {
 
 // Extract all equal-cost candidate next-hops from the all-pairs distances
 void PCINet::route(int r_start) {
-  // First, handle locally attached nodes at r_start
   for(map<int, PCIeLinkInfo>::iterator iter = router_list[0][r_start].begin();
       iter != router_list[0][r_start].end();
       iter++) {
@@ -757,7 +1347,6 @@ void PCINet::route(int r_start) {
 
   const vector<int> & dist = router_dist[r_start];
 
-  // Find all equal-cost candidate next hops from r_start toward each router target
   for(int target_router = 0; target_router < _size; target_router++) {
     if(target_router == r_start || dist[target_router] == numeric_limits<int>::max()) {
       continue;
@@ -769,14 +1358,13 @@ void PCINet::route(int r_start) {
         nbr_iter != router_list[1][r_start].end();
         nbr_iter++) {
       int nbr = nbr_iter->first;
-      int edge_lat = nbr_iter->second.latency;
+      int edge_lat = hopCost(nbr_iter->second);
       int port = nbr_iter->second.port;
       int nbr_to_target = router_dist[nbr][target_router];
 
       if(nbr_to_target != numeric_limits<int>::max() &&
          edge_lat + nbr_to_target == dist[target_router]) {
-        // Valid equal-cost candidate next hop
-        // Add candidate port for all destination nodes attached to target_router
+        // The port is a candidate for every node attached to target_router.
         for(map<int, PCIeLinkInfo>::iterator node_iter = router_list[0][target_router].begin();
             node_iter != router_list[0][target_router].end();
             node_iter++) {
@@ -790,33 +1378,28 @@ void PCINet::route(int r_start) {
     }
   }
 
-  // min takes the first candidate, which is otherwise the lowest port (the
-  // neighbor with the lowest router id). cross_first moves the next hops that
-  // are already in the destination's domain to the front, keeping port order
-  // within each group: e.g. in a 2x2 mesh whose two horizontal links both
-  // cross sockets, each switch crosses at its own level, and the two bridges
-  // share the diagonal traffic instead of the lower-id one taking it all.
-  if(cross_first) {
-    map<int, int>::const_iterator ri = router_domain.find(r_start);
-    const int here = (ri == router_domain.end()) ? 0 : ri->second;
+  // min takes the first candidate, by default the lowest port. cross_first
+  // moves next hops already in the destination's domain to the front;
+  // cross_last moves next hops in this router's own domain to the front.
+  // Port order is kept within each group.
+  if(cross_first || cross_last) {
+    const int here = router_dom[r_start];
     for(map<int, vector<int> >::iterator it = routing_table[r_start].begin();
         it != routing_table[r_start].end(); ++it) {
-      map<int, int>::const_iterator di = router_domain.find(node_list[it->first]);
-      const int dest_dom = (di == router_domain.end()) ? 0 : di->second;
+      const int dest_dom = router_dom[node_list[it->first]];
       if(dest_dom == here) continue;
       vector<int> first, rest;
       for(size_t p = 0; p < it->second.size(); ++p) {
         int nbr = port_next_router[r_start][it->second[p]];
-        map<int, int>::const_iterator ni = router_domain.find(nbr);
-        bool in_dest = nbr >= 0 && ni != router_domain.end() && ni->second == dest_dom;
-        (in_dest ? first : rest).push_back(it->second[p]);
+        const int nbr_dom = (nbr >= 0) ? router_dom[nbr] : -1;
+        const bool preferred = cross_first ? (nbr_dom == dest_dom) : (nbr_dom == here);
+        (preferred ? first : rest).push_back(it->second[p]);
       }
       first.insert(first.end(), rest.begin(), rest.end());
       it->second = first;
     }
   }
 
-  // Print summary of paths discovered
   for(map<int, vector<int> >::iterator it = routing_table[r_start].begin(); it != routing_table[r_start].end(); it++) {
     cout << "Router " << r_start << " -> Dest Node " << it->first << " candidate ports: [";
     for(size_t p = 0; p < it->second.size(); p++) {
@@ -826,11 +1409,9 @@ void PCINet::route(int r_start) {
   }
 }
 
-// Does the routing function create a cyclic channel dependency graph? Vertices
-// are router-to-router channels; an edge a->b means some packet may hold a
-// buffer behind channel a while waiting for one behind channel b. Injection
-// and ejection channels can never close a cycle and are left out. An acyclic
-// graph is deadlock-free as is (Dally & Seitz).
+// Vertices are router-to-router channels; an edge a->b means a packet may hold
+// a buffer behind channel a while waiting for one behind channel b. Injection
+// and ejection channels cannot close a cycle and are left out.
 bool PCINet::dependencyGraphIsCyclic( const string & routing ) const {
   // min only ever takes the first candidate; ecmp and adaptive may take any.
   const bool first_only = (routing == "min");
@@ -838,9 +1419,8 @@ bool PCINet::dependencyGraphIsCyclic( const string & routing ) const {
   // channel (r -> n) is vertex r * _size + n
   map<int, set<int> > edges;
   if(routing == "pinned") {
-    // Exactly the pass-throughs of the enumerated paths, which is all a
-    // pinned packet can ever do -- tighter than the all-candidates graph, and
-    // exact once a path filter removes some paths.
+    // Exactly the pass-throughs of the enumerated paths: a pinned packet can
+    // make no other.
     for(int s = 0; s < _size; ++s) {
       for(int t = 0; t < _size; ++t) {
         const vector<PCIePath> & P = paths[s][t];
@@ -852,23 +1432,41 @@ bool PCINet::dependencyGraphIsCyclic( const string & routing ) const {
       }
     }
   }
-  for(int r = 0; r < _size && routing != "pinned"; ++r) {
-    for(map<int, vector<int> >::const_iterator di = routing_table[r].begin();
-        di != routing_table[r].end(); ++di) {
-      int dest = di->first;
-      int t = node_router[dest];
-      const vector<int> & cand = di->second;
-      size_t nc = first_only ? 1 : cand.size();
-      for(size_t i = 0; i < nc; ++i) {
-        int n = port_next_router[r][cand[i]];
-        if(n < 0 || n == t) continue;   // ejects here, or ejects at the next router
-        map<int, vector<int> >::const_iterator ni = routing_table[n].find(dest);
-        if(ni == routing_table[n].end()) continue;
-        const vector<int> & next_cand = ni->second;
-        size_t nnc = first_only ? 1 : next_cand.size();
-        for(size_t j = 0; j < nnc; ++j) {
-          int m = port_next_router[n][next_cand[j]];
-          if(m >= 0) edges[r * _size + n].insert(n * _size + m);
+  // Table-driven routing: walk the candidates from every router with nodes
+  // attached, per destination. A table entry at a router no such packet enters
+  // would add a dependency that no traffic can create.
+  if(routing != "pinned") {
+    for(map<int, int>::const_iterator ni = node_list.begin(); ni != node_list.end(); ++ni) {
+      const int dest = ni->first, t = ni->second;
+      if(inert_nodes.count(dest)) continue;       // no packet is ever sent to it
+      vector<bool> seen(_size, false);
+      vector<int> todo;
+      for(int r = 0; r < _size; ++r) {
+        const bool has_nodes = hasEndpoint(r);
+        if(r != t && has_nodes && routing_table[r].count(dest)) {
+          seen[r] = true;
+          todo.push_back(r);
+        }
+      }
+      while(!todo.empty()) {
+        const int r = todo.back();
+        todo.pop_back();
+        const vector<int> & cand = routing_table[r].find(dest)->second;
+        const size_t nc = first_only ? 1 : cand.size();
+        for(size_t i = 0; i < nc; ++i) {
+          const int n = port_next_router[r][cand[i]];
+          if(n < 0 || n == t) continue;   // ejects here, or ejects at the next router
+          map<int, vector<int> >::const_iterator nx = routing_table[n].find(dest);
+          if(nx == routing_table[n].end()) continue;
+          const size_t nnc = first_only ? 1 : nx->second.size();
+          for(size_t j = 0; j < nnc; ++j) {
+            const int m = port_next_router[n][nx->second[j]];
+            if(m >= 0) edges[r * _size + n].insert(n * _size + m);
+          }
+          if(!seen[n]) {
+            seen[n] = true;
+            todo.push_back(n);
+          }
         }
       }
     }
@@ -900,12 +1498,9 @@ bool PCINet::dependencyGraphIsCyclic( const string & routing ) const {
   return peeled < indeg.size();
 }
 
-// Every routing function here stays on shortest paths, so hops_left toward the
-// destination strictly decreases hop by hop. Giving each router-to-router hop
-// its own slice of VCs, indexed by hops_left at the next router, therefore
-// orders the buffers and makes the dependency graph acyclic -- for every
-// topology, without forbidding any of the equal-cost paths that multipath
-// routing exists to use.
+// On shortest paths hops_left strictly decreases hop by hop, so a VC slice per
+// router-to-router hop, indexed by hops_left at the next router, orders the
+// buffers and makes the dependency graph acyclic on any topology.
 void PCINet::setupDeadlockAvoidance( const Configuration &config ) {
   const string mode    = config.GetStr("pcinet_deadlock_avoidance");
   const string routing = config.GetStr("routing_function");
@@ -941,13 +1536,31 @@ void PCINet::setupDeadlockAvoidance( const Configuration &config ) {
     exit(-1);
   }
 
-  // Distance classes are indexed by hops_left, which decreases only along
-  // shortest routes, so they order nothing once pinned routes are not
-  // shortest. Decide on the requested mode and on cyclicity, never on the
-  // computed class count: a full mesh has max_hops = 1 (one class) although
-  // its per-bridge two-hop routes can close a cycle.
-  if(nonminimal_paths && (mode == "vc_classes" || (mode == "auto" && cyclic))) {
-    cout << "PCINet: pcinet_cross_domain_paths = per_bridge gives routes that are "
+  // Distance classes order only shortest routes, so refuse them once a route
+  // filter has put a longer route's next hop in the table. Decide on the mode
+  // and on cyclicity, not on the class count: a full mesh has one class
+  // although its routes that are not shortest can close a cycle.
+  if(routing != "pinned" && table_nonminimal &&
+     (mode == "vc_classes" || (mode == "auto" && cyclic))) {
+    cout << "PCINet: pcinet_route_filter = " << config.GetStr("pcinet_route_filter")
+         << " gives routes that are not shortest, and distance classes only order "
+         << "shortest routes; the " << routing << " graph here is "
+         << (cyclic ? "CYCLIC" : "acyclic") << ". Use pcinet_deadlock_avoidance = auto "
+         << "where the filter leaves no cycle, routing_function = pinned with loopfree, "
+         << "or none to accept the deadlock risk" << endl;
+    exit(-1);
+  }
+  // The same for enumerated paths that are not shortest. Only pinned routing
+  // sends traffic along the path set.
+  if(routing == "pinned" && nonminimal_paths &&
+     (mode == "vc_classes" || (mode == "auto" && cyclic))) {
+    ostringstream why;
+    if(config.GetStr("pcinet_cross_domain_paths") == "per_bridge") {
+      why << "pcinet_cross_domain_paths = per_bridge";
+    } else {
+      why << "pcinet_path_stretch = " << config.GetInt("pcinet_path_stretch");
+    }
+    cout << "PCINet: " << why.str() << " gives routes that are "
          << "not shortest, and distance classes only order shortest routes; the "
          << "pinned graph here is " << (cyclic ? "CYCLIC" : "acyclic") << ". Use "
          << "pcinet_deadlock_avoidance = loopfree (or none to accept the "
@@ -984,9 +1597,7 @@ void PCINet::setupDeadlockAvoidance( const Configuration &config ) {
   }
 }
 
-// ---------------------------------------------------------------------------
 // Topology file parsing
-// ---------------------------------------------------------------------------
 
 // Tokenize a line into whitespace-separated fields, dropping any '#' comment.
 static void pcinet_tokenize(const string & line, vector<string> & tok) {
@@ -1032,14 +1643,21 @@ struct PCIeAttrs {
   int    width;           // -1 == unset (lane count)
   double bw_bytes_per_ns; // -1 == unset
   int    cpf;             // -1 == unset (explicit override)
+  PcieLinkCredits credits; // ph, pd_bytes, ...: -1 == unset (config pools)
   PCIeAttrs(PCIePortType pt, PCIeLinkType lt, int l, int d)
     : ptype(pt), ltype(lt), lat(l), domain_id(d),
       gen(-1), width(-1), bw_bytes_per_ns(-1.0), cpf(-1) {}
 };
 
+// A link sends one flit every whole number of cycles, so only rates of
+// flit_bytes / (n * ns_per_cycle) bytes per ns are exact. PCIe Gen3-5 rates
+// are 1.6% under such a value (128b/130b coding) and round to it. A rate
+// further from its rounded value than this fraction is refused.
+static const double kPcinetRateTolerance = 0.02;
+
 // Collapse whatever bandwidth spec was given into cycles-per-flit.
 // Precedence: explicit cpf > bw_gbps > gen/width > default (full rate).
-static int pcinet_resolve_cpf(const PCIeAttrs & a, int flit_bytes, int line_no) {
+static int pcinet_resolve_cpf(const PCIeAttrs & a, int flit_bytes, double ns_per_cycle, int line_no) {
   if(a.cpf > 0) return a.cpf;
 
   double bytes_per_ns = -1.0;
@@ -1053,8 +1671,7 @@ static int pcinet_resolve_cpf(const PCIeAttrs & a, int flit_bytes, int line_no) 
     return 1;  // unspecified links run at the reference full rate
   }
 
-  // One cycle is one ns, so bytes/ns and the flit size give cycles per flit.
-  double exact = (double)flit_bytes / bytes_per_ns;
+  double exact = (double)flit_bytes / (bytes_per_ns * ns_per_cycle);
   int cpf = (int)(exact + 0.5);
   if(cpf < 1) {
     ostringstream os;
@@ -1063,21 +1680,33 @@ static int pcinet_resolve_cpf(const PCIeAttrs & a, int flit_bytes, int line_no) 
        << "links this fast";
     pcinet_parse_error(line_no, os.str());
   }
+  const double modelled = (double)flit_bytes / ((double)cpf * ns_per_cycle);   // bytes per ns
+  if(modelled > bytes_per_ns * (1.0 + kPcinetRateTolerance) ||
+     modelled < bytes_per_ns * (1.0 - kPcinetRateTolerance)) {
+    ostringstream os;
+    os.precision(4);
+    os << "link rate " << bytes_per_ns << " GB/s needs " << exact << " cycles/flit; rounded to "
+       << cpf << " it would run at " << modelled << " GB/s ("
+       << (modelled > bytes_per_ns ? "+" : "") << 100.0 * (modelled / bytes_per_ns - 1.0)
+       << "%). Use a rate of flit_bytes / (n * ns_per_cycle), change flit_bytes or "
+       << "ns_per_cycle (" << flit_bytes << " B, " << ns_per_cycle << " ns), or give cpf";
+    pcinet_parse_error(line_no, os.str());
+  }
   return cpf;
 }
 
-// Parse the attributes that may follow a node or router clause. Walks tok by
-// index so an unrecognized token -- which is the start of the next clause -- is
-// left unconsumed for the caller. The original stringstream version consumed it
-// and then broke, silently dropping every clause after the first on a
-// multi-item line.
+// Parse the attributes that may follow a node or router clause. An
+// unrecognized token starts the next clause and is left for the caller.
 static void pcinet_parse_attrs(const vector<string> & tok, size_t & i, int line_no,
                                PCIeAttrs & a, bool allow_domain) {
   while(i < tok.size()) {
     const string & k = tok[i];
+    int credit_type = -1;
+    bool credit_is_data = false;
+    const bool is_credit = PcieCreditAttribute(k, credit_type, credit_is_data);
     bool needs_value = (k == "port_type" || k == "link_type" || k == "lat" ||
                         k == "gen" || k == "width" || k == "bw_gbps" ||
-                        k == "cpf" || (k == "domain" && allow_domain));
+                        k == "cpf" || is_credit || (k == "domain" && allow_domain));
     if(needs_value && i + 1 >= tok.size()) {
       pcinet_parse_error(line_no, k + " needs a value");
     }
@@ -1119,6 +1748,15 @@ static void pcinet_parse_attrs(const vector<string> & tok, size_t & i, int line_
     } else if(k == "cpf") {
       a.cpf = atoi(tok[i+1].c_str());
       if(a.cpf < 1) pcinet_parse_error(line_no, "cpf must be >= 1");
+      i += 2;
+    } else if(is_credit) {
+      // Credits of the receiver on this link direction, replacing the
+      // configuration's pcie_<attr> for this link only (0 = infinite, data in
+      // bytes). Both directions of a router link get them.
+      const int v = atoi(tok[i+1].c_str());
+      if(v < 0) pcinet_parse_error(line_no, k + " must be non-negative (0 = infinite)");
+      if(credit_is_data) a.credits.data_bytes[credit_type] = v;
+      else               a.credits.hdr[credit_type] = v;
       i += 2;
     } else if(isdigit((unsigned char)k[0])) {
       a.lat = atoi(k.c_str());   // bare integer == latency (anynet compat)
@@ -1169,7 +1807,13 @@ void PCINet::readFile() {
 
         PCIeAttrs a(PORT_DOWNSTREAM, LINK_TRANSPARENT, 1, router_domain[head_id]);
         pcinet_parse_attrs(tok, i, line_no, a, true);
-        int cpf = pcinet_resolve_cpf(a, flit_bytes, line_no);
+        int cpf = pcinet_resolve_cpf(a, flit_bytes, ns_per_cycle, line_no);
+        if(a.credits.Any()) {
+          // The node side of a node link is the traffic manager's injection
+          // state, which is not built here; only router links take them.
+          pcinet_parse_error(line_no, "per-link credits (ph, pd_bytes, ...) are "
+                             "only supported on router-to-router links");
+        }
 
         if(node_list.count(node_id) != 0 && node_list[node_id] != head_id) {
           cout << "PCINet: Node " << node_id << " connected to multiple routers ("
@@ -1192,11 +1836,13 @@ void PCINet::readFile() {
 
         PCIeAttrs a(PORT_GENERIC, LINK_TRANSPARENT, 1, 0);
         pcinet_parse_attrs(tok, i, line_no, a, false);
-        int cpf = pcinet_resolve_cpf(a, flit_bytes, line_no);
+        int cpf = pcinet_resolve_cpf(a, flit_bytes, ns_per_cycle, line_no);
 
-        router_list[1][head_id][other_router_id] = PCIeLinkInfo(-1, a.lat, cpf, a.ptype, a.ltype);
+        PCIeLinkInfo li(-1, a.lat, cpf, a.ptype, a.ltype);
+        li.credits = a.credits;
+        router_list[1][head_id][other_router_id] = li;
         if(router_list[1][other_router_id].count(head_id) == 0) {
-          router_list[1][other_router_id][head_id] = PCIeLinkInfo(-1, a.lat, cpf, a.ptype, a.ltype);
+          router_list[1][other_router_id][head_id] = li;
         }
 
       } else if(kw == "domain") {
@@ -1211,19 +1857,15 @@ void PCINet::readFile() {
     }
   }
 
-  // anynet keeps the router and node adjacency maps in lockstep; check the same
-  // here so a desynchronized key set is caught rather than indexed out of bounds
-  // in _BuildNet, which dereferences router_list[1].find() without checking end().
-  // A hard check rather than assert(): an embedding build may define NDEBUG.
+  // Both adjacency maps must hold the same routers.
   if(router_list[0].size() != router_list[1].size()) {
     cout << "PCINet: internal error, node/router adjacency maps desynchronized ("
          << router_list[0].size() << " vs " << router_list[1].size() << ")" << endl;
     exit(-1);
   }
 
-  // _routers[] and the outport[] scratch array in _BuildNet are indexed by router
-  // id, so ids must be dense and zero-based -- the same rule the node check below
-  // enforces for nodes.
+  // _routers[] and outport[] in _BuildNet are indexed by router id, so ids
+  // must be dense and zero-based.
   int max_router = -1;
   for(map<int, map<int, PCIeLinkInfo> >::iterator ri = router_list[1].begin();
       ri != router_list[1].end(); ++ri) {
@@ -1239,7 +1881,6 @@ void PCINet::readFile() {
     exit(-1);
   }
 
-  // Verification: ensure sequential node numbering starting from 0
   vector<int> node_check;
   for(map<int, int>::iterator ni = node_list.begin(); ni != node_list.end(); ++ni) {
     node_check.push_back(ni->first);

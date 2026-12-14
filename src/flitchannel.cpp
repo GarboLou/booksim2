@@ -78,9 +78,7 @@ void FlitChannel::SetSink(Router const * const router, int port) {
 
 void FlitChannel::Send(Flit * f) {
   if(f) {
-    // The caller is responsible for honouring IsReady(). Sending into a busy
-    // channel would silently overwrite the flit already in the input slot, so
-    // trap it here rather than lose traffic.
+    // Sending into a busy channel would overwrite the flit in the input slot.
     assert(IsReady());
     if(_check_whole_packets) _CheckWholePacket(f);
     _next_free_time = GetSimTime() + _cycles_per_flit;

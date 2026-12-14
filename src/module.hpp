@@ -43,6 +43,9 @@ private:
 
 protected:
   void _AddChild( Module *child );
+  // Forget a child that is about to be deleted. DisplayHierarchy walks
+  // _children, so a deleted child must not stay in it.
+  void _RemoveChild( Module *child );
 
 public:
   Module( Module *parent, const string& name );

@@ -55,6 +55,17 @@ void Module::_AddChild( Module *child )
   _children.push_back( child );
 }
 
+void Module::_RemoveChild( Module *child )
+{
+  for ( vector<Module *>::iterator it = _children.begin( );
+	it != _children.end( ); ++it ) {
+    if ( *it == child ) {
+      _children.erase( it );
+      return;
+    }
+  }
+}
+
 void Module::DisplayHierarchy( int level, ostream & os ) const
 {
   vector<Module *>::const_iterator mod_iter;

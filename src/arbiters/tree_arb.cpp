@@ -77,7 +77,7 @@ void TreeArbiter::UpdateState() {
   }
 }
 
-void TreeArbiter::AddRequest( int input, int id, int pri )
+void TreeArbiter::AddRequest( int input, int id, Priority pri )
 {
   Arbiter::AddRequest(input, id, pri);
   int group_index = input / _group_size;
@@ -85,13 +85,14 @@ void TreeArbiter::AddRequest( int input, int id, int pri )
   ++_group_reqs[group_index];
 }
 
-int TreeArbiter::Arbitrate( int* id, int* pri ) {
+int TreeArbiter::Arbitrate( int* id, Priority* pri ) {
   if(!_num_reqs) {
     return -1;
   } 
   for(int i = 0; i < (int)_group_arbiters.size(); ++i) {
     if(_group_reqs[i]) {
-      int group_id, group_pri;
+      int group_id;
+      Priority group_pri;
       _group_arbiters[i]->Arbitrate(&group_id, &group_pri);
       _global_arbiter->AddRequest(i, group_id, group_pri);
     }

@@ -124,7 +124,7 @@ void Power_Module::calcChannel(const FlitChannel* f){
   channelArea += areaChannel(K,N,M);
 
   //activity factor;
-  const vector<int> temp = f->GetActivity();
+  const vector<long long> temp = f->GetActivity();
   vector<double> a(classes);
   for(int i = 0; i< classes; i++){
 

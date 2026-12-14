@@ -15,20 +15,19 @@
 
 using namespace std;
 
-// The pass-throughs (turns) of everything in flight, as a reference-counted
-// graph over router-to-router channels: an edge a->b means some registered
-// packet may hold a buffer behind channel a while it waits for channel b.
-// Loop-free path selection (pcinet_deadlock_avoidance = loopfree) admits a path
-// only if its turns keep this graph acyclic, which keeps whatever is in flight
-// deadlock-free (Dally & Seitz) without extra VCs.
+// The turns of everything in flight, as a reference-counted graph over
+// router-to-router channels: an edge a->b means some registered packet may
+// hold a buffer behind channel a while it waits for channel b. Loop-free path
+// selection admits a path only if its turns keep this graph acyclic, which
+// keeps the traffic in flight deadlock-free without extra VCs.
 class TurnGraph {
 public:
   typedef pair<int, int> Turn;   // (in channel, out channel)
 
   explicit TurnGraph( int channels = 0 );
 
-  // Would registering these turns keep the graph acyclic? Turns already in
-  // use add no edge, so a path made only of those is always admissible.
+  // True when registering these turns keeps the graph acyclic. Turns already
+  // in use add no edge.
   bool CanAdd( const vector<Turn> & turns ) const;
   void Add( const vector<Turn> & turns );
   // Releases one reference per turn; aborts if a reference goes negative.
@@ -49,11 +48,8 @@ private:
 };
 
 // Lifetime of loop-free admission units (a request, flow or packet). A unit's
-// turns are registered when it is admitted, before its first packet is
-// queued, and released exactly once: when it is fully generated and its last
-// outstanding packet has retired. A unit whose packets have all retired while
-// more remain to be generated keeps its turns, since its next packets will
-// use the same path.
+// turns are registered when it is admitted and released exactly once, when it
+// is fully generated and its last outstanding packet has retired.
 class LoopFreeUnits {
 public:
   LoopFreeUnits( int pools = 0, int channels = 0 );
@@ -68,7 +64,7 @@ public:
   void UnitGenerated( int unit );     // no more packets will be generated
   void PacketRetired( int unit );     // a packet's tail left the network
 
-  // Is unit live and registered for exactly this path's turns?
+  // True when unit is live and registered for exactly this path's turns.
   bool Holds( int unit, const vector<TurnGraph::Turn> * turns ) const {
     return unit >= 0 && unit < (int)_units.size() && _units[unit].live &&
            _units[unit].turns == turns;

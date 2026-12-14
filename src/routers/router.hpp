@@ -101,6 +101,15 @@ public:
 
   virtual void AddInputChannel( FlitChannel *channel, CreditChannel *backchannel );
   virtual void AddOutputChannel( FlitChannel *channel, CreditChannel *backchannel );
+  inline int NumInputChannels( ) const { return _input_channels.size(); }
+
+  // Per-link PCIe credits. port_config is the configuration with the credit
+  // and storage keys of one link direction (ApplyPcieLinkCredits).
+  // SetOutputPcieCredits rebuilds the credit state for the receiver behind
+  // `output`; SetInputStorage rebuilds the input buffer behind `input`. Call
+  // both before any flit moves. Only IQRouter supports them.
+  virtual void SetOutputPcieCredits( int output, const Configuration & port_config );
+  virtual void SetInputStorage( int input, const Configuration & port_config );
  
   inline FlitChannel * GetInputChannel( int input ) const {
     assert((input >= 0) && (input < _inputs));
@@ -122,6 +131,7 @@ public:
 
 
   virtual int GetUsedCredit(int o) const = 0;
+  virtual bool OutputAtCreditLimit(int o, unsigned types) const { return false; }
   virtual int GetBufferOccupancy(int i) const = 0;
 
 #ifdef TRACK_BUFFERS
@@ -163,8 +173,7 @@ public:
   virtual vector<int> FreeCredits() const = 0;
   virtual vector<int> MaxCredits() const = 0;
 
-  // PCIe protocol credits (pcie_credits = 1): has every output's receiver
-  // got all its header and data credits back?
+  // True when every output's receiver has all its PCIe credits back.
   virtual bool PcieCreditsIdle() const { return true; }
 
 #ifdef TRACK_STALLS

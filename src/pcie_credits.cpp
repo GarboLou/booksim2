@@ -166,7 +166,7 @@ PcieCreditLimits ReadPcieCreditLimits( const Configuration & config )
     const int h = config.GetInt(kCreditKeys[t][0]);
     const int d = config.GetInt(kCreditKeys[t][1]);
     lim.hdr[t]  = (h == 0) ? -1 : h;
-    lim.data[t] = (d == 0) ? -1 : d / 16;
+    lim.data[t] = (d == 0) ? -1 : d / kPcieDataCreditBytes;
   }
   return lim;
 }
@@ -183,7 +183,7 @@ vector<int> PcieDataReturns( int payload_bytes, int overhead_bytes, int flit_byt
     } else {
       int covered = (i + 1) * flit_bytes - overhead_bytes;
       covered = max(0, min(covered, payload_bytes));
-      units = covered / 16;
+      units = covered / kPcieDataCreditBytes;
     }
     ret[i] = units - returned;
     returned = units;
@@ -191,10 +191,11 @@ vector<int> PcieDataReturns( int payload_bytes, int overhead_bytes, int flit_byt
   return ret;
 }
 
-int PcieStorageFlits( int hdr, int data_units, int mps, int overhead_bytes, int flit_bytes )
+int PcieStorageFlits( int hdr, int data_units, int mps, int overhead_bytes, int flit_bytes,
+                      bool header_only )
 {
-  // A set of admitted TLPs holds at most hdr * (flits of a full TLP) flits,
-  // and at most data_units * max_p(flits(p) / units(p)) flits.
+  // A set of admitted TLPs that all carry data holds at most hdr * (flits of
+  // a full TLP) flits, and at most data_units * max_p(flits(p) / units(p)).
   long long bound = kInfiniteFlits;
   if(hdr >= 0) {
     bound = min(bound, (long long)hdr * Flits(mps, overhead_bytes, flit_bytes));
@@ -208,8 +209,78 @@ int PcieStorageFlits( int hdr, int data_units, int mps, int overhead_bytes, int 
     }
     bound = min(bound, by_data);
   }
-  return (int)bound;
+  if(!header_only) return (int)bound;
+
+  // A header-only TLP (a read request) takes no data credit, so only the
+  // header limit bounds it. Every TLP holds the flits of a bare header plus
+  // what its payload adds.
+  if(hdr < 0) return kInfiniteFlits;
+  const long long bare = max(1, Flits(0, overhead_bytes, flit_bytes));
+  long long mixed = (long long)hdr * Flits(mps, overhead_bytes, flit_bytes);
+  if(data_units >= 0) {
+    long long added = 0;
+    for(int p = 1; p <= mps; ++p) {
+      const long long f = Flits(p, overhead_bytes, flit_bytes) - bare;
+      const long long u = PcieDataUnits(p);
+      added = max(added, ((long long)data_units * f + u - 1) / u);
+    }
+    mixed = min(mixed, (long long)hdr * bare + added);
+  }
+  // Never below the bound for TLPs that all carry data.
+  return (int)max(bound, mixed);
 }
+
+namespace {
+
+// Validate the six pcie_* credit keys and derive the private pools from them
+// (private_bufs, private_buf_size/start_vc/end_vc, buf_size). begin/end are
+// the validated VC ranges per type. Appends one budget line per type.
+void DerivePcieStorage( Configuration & config, const int begin[PCIE_NUM_TYPES],
+                        const int end[PCIE_NUM_TYPES], ostringstream & budget )
+{
+  const int mps        = config.GetInt("pcie_mps");
+  const int overhead   = config.GetInt("pcie_tlp_overhead_bytes");
+  const int flit_bytes = config.GetInt("flit_bytes");
+  if(mps <= 0 || overhead < 0 || flit_bytes <= 0) {
+    Fail("pcie_mps, pcie_tlp_overhead_bytes and flit_bytes must be valid");
+  }
+
+  vector<int> size(PCIE_NUM_TYPES), start(PCIE_NUM_TYPES), stop(PCIE_NUM_TYPES);
+  int total = 0;
+  for(int t = 0; t < PCIE_NUM_TYPES; ++t) {
+    const int h = config.GetInt(kCreditKeys[t][0]);
+    const int d = config.GetInt(kCreditKeys[t][1]);
+    if(h < 0 || d < 0) Fail(string(kCreditKeys[t][0]) + " / " + kCreditKeys[t][1] +
+                            " must be non-negative (0 = infinite)");
+    if(d % kPcieDataCreditBytes != 0) Fail(string(kCreditKeys[t][1]) + " must be a multiple of 16 "
+                         "(one data credit is 16 B)");
+    if(d != 0 && d < kPcieDataCreditBytes * PcieDataUnits(mps)) {
+      ostringstream os;
+      os << kCreditKeys[t][1] << " = " << d << " cannot admit even one full TLP "
+         << "(pcie_mps = " << mps << " needs " << kPcieDataCreditBytes * PcieDataUnits(mps) << ")";
+      Fail(os.str());
+    }
+    size[t]  = PcieStorageFlits(h == 0 ? -1 : h, d == 0 ? -1 : d / kPcieDataCreditBytes, mps, overhead,
+                                flit_bytes, t == PCIE_NP);   // read requests are Non-Posted
+    start[t] = begin[t];
+    stop[t]  = end[t];
+    total   += size[t];
+    budget << "  " << PcieTypeName(t) << ": "
+           << (h ? to_string(h) : string("infinite")) << " header credits, "
+           << (d ? to_string(d) + " B (" + to_string(d / kPcieDataCreditBytes) + " data credits)"
+                 : string("infinite data"))
+           << " -> " << size[t] << " flits of input storage, VCs " << begin[t]
+           << "-" << end[t] << endl;
+  }
+
+  config.Assign("private_bufs", PCIE_NUM_TYPES);
+  config.Assign("private_buf_size", IntArray(size));
+  config.Assign("private_buf_start_vc", IntArray(start));
+  config.Assign("private_buf_end_vc", IntArray(stop));
+  config.Assign("buf_size", total);
+}
+
+} // namespace
 
 void ApplyPcieCreditConfig( Configuration & config )
 {
@@ -222,6 +293,19 @@ void ApplyPcieCreditConfig( Configuration & config )
     Fail("pcie_credits = 1 needs buffer_policy = shared (or limited, the capped "
          "variant); got " + bp);
   }
+  // whole_tlp admits a TLP only when the receiver can hold all of its flits
+  // on one VC, so a cap below a maximum-size TLP would deadlock the run.
+  if(bp == "limited" && config.GetInt("whole_tlp") > 0) {
+    const int cap = config.GetInt("max_held_slots");
+    const int tlp = Flits(config.GetInt("pcie_mps"), config.GetInt("pcie_tlp_overhead_bytes"),
+                          max(1, config.GetInt("flit_bytes")));
+    if(cap >= 0 && cap < tlp) {
+      ostringstream os;
+      os << "whole_tlp = 1 with buffer_policy = limited needs max_held_slots >= " << tlp
+         << " flits, one maximum-size TLP (got " << cap << ")";
+      Fail(os.str());
+    }
+  }
   if(config.GetInt("buf_size") >= 0 || config.GetInt("private_bufs") >= 0 ||
      !config.GetStr("private_buf_size").empty() ||
      config.GetInt("private_buf_size") != 1 ||
@@ -232,8 +316,6 @@ void ApplyPcieCreditConfig( Configuration & config )
     Fail("pcie_credits = 1 derives buf_size and the private_buf* keys from the "
          "pcie_* credits; remove them from the config");
   }
-  // Two heads granted to one output in the same cycle would both pass the
-  // credit check before either reserves; one grant per output avoids that.
   if(config.GetInt("output_speedup") != 1) {
     Fail("pcie_credits = 1 needs output_speedup = 1 (otherwise two TLPs could "
          "claim the same last credits in one cycle)");
@@ -263,47 +345,8 @@ void ApplyPcieCreditConfig( Configuration & config )
     }
   }
 
-  const int mps        = config.GetInt("pcie_mps");
-  const int overhead   = config.GetInt("pcie_tlp_overhead_bytes");
-  const int flit_bytes = config.GetInt("flit_bytes");
-  if(mps <= 0 || overhead < 0 || flit_bytes <= 0) {
-    Fail("pcie_mps, pcie_tlp_overhead_bytes and flit_bytes must be valid");
-  }
-
-  vector<int> size(PCIE_NUM_TYPES), start(PCIE_NUM_TYPES), stop(PCIE_NUM_TYPES);
   ostringstream budget;
-  int total = 0;
-  for(int t = 0; t < PCIE_NUM_TYPES; ++t) {
-    const int h = config.GetInt(kCreditKeys[t][0]);
-    const int d = config.GetInt(kCreditKeys[t][1]);
-    if(h < 0 || d < 0) Fail(string(kCreditKeys[t][0]) + " / " + kCreditKeys[t][1] +
-                            " must be non-negative (0 = infinite)");
-    if(d % 16 != 0) Fail(string(kCreditKeys[t][1]) + " must be a multiple of 16 "
-                         "(one data credit is 16 B)");
-    if(d != 0 && d < 16 * PcieDataUnits(mps)) {
-      ostringstream os;
-      os << kCreditKeys[t][1] << " = " << d << " cannot admit even one full TLP "
-         << "(pcie_mps = " << mps << " needs " << 16 * PcieDataUnits(mps) << ")";
-      Fail(os.str());
-    }
-    size[t]  = PcieStorageFlits(h == 0 ? -1 : h, d == 0 ? -1 : d / 16, mps, overhead,
-                                flit_bytes);
-    start[t] = begin[t];
-    stop[t]  = end[t];
-    total   += size[t];
-    budget << "  " << PcieTypeName(t) << ": "
-           << (h ? to_string(h) : string("infinite")) << " header credits, "
-           << (d ? to_string(d) + " B (" + to_string(d / 16) + " data credits)"
-                 : string("infinite data"))
-           << " -> " << size[t] << " flits of input storage, VCs " << begin[t]
-           << "-" << end[t] << endl;
-  }
-
-  config.Assign("private_bufs", PCIE_NUM_TYPES);
-  config.Assign("private_buf_size", IntArray(size));
-  config.Assign("private_buf_start_vc", IntArray(start));
-  config.Assign("private_buf_end_vc", IntArray(stop));
-  config.Assign("buf_size", total);
+  DerivePcieStorage(config, begin, end, budget);
 
   const int xbar = config.GetInt("st_prepare_delay") + config.GetInt("st_final_delay");
   const int speedup = config.GetInt("output_speedup");
@@ -312,4 +355,49 @@ void ApplyPcieCreditConfig( Configuration & config )
        << "  output queue: " << config.GetInt("output_buffer_size")
        << " flits per port, plus up to " << (xbar * speedup + speedup - 1)
        << " flits already in the crossbar pipeline" << endl;
+}
+
+PcieLinkCredits::PcieLinkCredits()
+{
+  for(int t = 0; t < PCIE_NUM_TYPES; ++t) { hdr[t] = -1; data_bytes[t] = -1; }
+}
+
+bool PcieLinkCredits::Any() const
+{
+  for(int t = 0; t < PCIE_NUM_TYPES; ++t) {
+    if(hdr[t] >= 0 || data_bytes[t] >= 0) return true;
+  }
+  return false;
+}
+
+bool PcieCreditAttribute( const string & attr, int & type, bool & is_data )
+{
+  // The topology attribute is the config key without its "pcie_" prefix.
+  for(int t = 0; t < PCIE_NUM_TYPES; ++t) {
+    for(int d = 0; d < 2; ++d) {
+      if(attr == string(kCreditKeys[t][d]).substr(5)) {
+        type = t;
+        is_data = (d == 1);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void ApplyPcieLinkCredits( Configuration & port_config, const PcieLinkCredits & credits,
+                           const string & where )
+{
+  if(port_config.GetInt("pcie_credits") != 1) {
+    Fail(where + " gives per-link credits, which need pcie_credits = 1");
+  }
+  for(int t = 0; t < PCIE_NUM_TYPES; ++t) {
+    if(credits.hdr[t] >= 0)        port_config.Assign(kCreditKeys[t][0], credits.hdr[t]);
+    if(credits.data_bytes[t] >= 0) port_config.Assign(kCreditKeys[t][1], credits.data_bytes[t]);
+  }
+  int begin[PCIE_NUM_TYPES], end[PCIE_NUM_TYPES];
+  for(int t = 0; t < PCIE_NUM_TYPES; ++t) PcieTypeVcRange(port_config, t, begin[t], end[t]);
+  ostringstream budget;
+  DerivePcieStorage(port_config, begin, end, budget);
+  cout << "PCIe credits on " << where << " (per-link override):" << endl << budget.str();
 }

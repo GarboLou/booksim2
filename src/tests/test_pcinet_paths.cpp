@@ -1,5 +1,4 @@
-// Path enumeration and pinned routing on the hand-authored PCINet topologies
-// and generated test topologies.
+// Path enumeration and pinned routing on the PCINet runfile and test topologies.
 
 #include <set>
 #include <sys/wait.h>
@@ -12,7 +11,7 @@
 
 namespace {
 
-// Routers diagonal to each other on the 4-switch cycle: 2 shortest paths.
+// `diagonal` lists the router pairs with two shortest paths; every other pair has one.
 struct TopoCase {
   const char * cfg;
   std::set<std::pair<int, int> > diagonal;
@@ -21,17 +20,16 @@ struct TopoCase {
   TopoCase() : cfg(NULL), pinned_cyclic(false), min_cyclic(false) {}
 };
 
+// Builds the network of `cfg` with overrides `ov`; `text` receives what the build printed.
 PCINet * Build(BookSimConfig & config, const std::string & cfg,
-               const std::vector<std::pair<std::string, std::string> > & ov) {
+               const std::vector<std::pair<std::string, std::string> > & ov,
+               std::string * text = NULL) {
   LoadConfig(config, cfg, ov);
-  BooksimGlobalInit(config);
-  QuietCout quiet;
-  Network * n = Network::New(config, "network_0");
-  return dynamic_cast<PCINet *>(n);
+  return BuildPcinet(config, false, true, text);
 }
 
-// Walk a pinned packet hop by hop through PinnedOutputPort and check it
-// visits exactly the routers of its path and ends at the destination's port.
+// Walks a pinned packet through PinnedOutputPort: it visits exactly the routers
+// of its path and ends at the destination's port.
 void WalkPinned(const PCINet * net, int src, int dst, int key) {
   Flit * f = Flit::New();
   f->src = src;
@@ -103,9 +101,8 @@ void CheckTopology(const TopoCase & tc) {
     }
   }
   CHECK_EQ(net->dependencyGraphIsCyclic("pinned"), tc.pinned_cyclic);
-  // min's graph only ever uses the first candidate: acyclic on the 4-switch
-  // cycles, but on an 8-switch ring its 3-hop routes chain all the way round.
-  // The all-candidates graph of ecmp is cyclic exactly on the cycles.
+  // min uses the first candidate only: acyclic on the 4-switch cycles, cyclic on
+  // the 8-switch ring. ecmp uses all candidates, like pinned.
   CHECK_EQ(net->dependencyGraphIsCyclic("min"), tc.min_cyclic);
   CHECK_EQ(net->dependencyGraphIsCyclic("ecmp"), tc.pinned_cyclic);
 
@@ -119,15 +116,8 @@ void CheckTruncation() {
   std::vector<std::pair<std::string, std::string> > ov;
   ov.push_back(std::make_pair("routing_function", "pinned"));
   ov.push_back(std::make_pair("max_paths_per_pair", "1"));
-  LoadConfig(config, "runfiles/simai_ring_torus.cfg", ov);
-  BooksimGlobalInit(config);
-  PCINet * net;
   std::string text;
-  {
-    QuietCout quiet;
-    net = dynamic_cast<PCINet *>(Network::New(config, "network_0"));
-    text = quiet.Text();
-  }
+  PCINet * net = Build(config, "runfiles/simai_ring_torus.cfg", ov, &text);
   CHECK(net != NULL);
   if(!net) return;
   // G0 (SW0) -> G4 (SW2) is a diagonal pair: two paths, capped to one.
@@ -139,10 +129,7 @@ void CheckTruncation() {
   BooksimGlobalCleanup();
 }
 
-// Two-socket dual-tree with an NTB (utils/gen_dual_socket.py, placement B,
-// UPI at 32 GB/s): routers SW0 = 0, SW1 = 1, SW2 = 2, SW3 = 3, RC0 = 4,
-// RC1 = 5; socket 0 = {0, 2, 4}, socket 1 = {1, 3, 5}. G0, G1 on SW0; G2, G3
-// on SW2; G4, G5 on SW1; G6, G7 on SW3.
+// A router sequence, for comparing against a path.
 std::vector<int> R(int a, int b, int c = -1, int d = -1, int e = -1, int f = -1) {
   int v[6] = { a, b, c, d, e, f };
   std::vector<int> out;
@@ -150,6 +137,9 @@ std::vector<int> R(int a, int b, int c = -1, int d = -1, int e = -1, int f = -1)
   return out;
 }
 
+// tests/topo/dual4B_ntb: a dual tree with an NTB. Routers SW0..SW3 = 0..3,
+// RC0 = 4, RC1 = 5; socket 0 = {0, 2, 4}, socket 1 = {1, 3, 5}. G0, G1 on SW0;
+// G2, G3 on SW2; G4, G5 on SW1; G6, G7 on SW3.
 void CheckDualSocket() {
   std::cout << "-- tests/topo/dual4B_ntb.cfg, shortest" << std::endl;
   {
@@ -215,8 +205,7 @@ void CheckDualSocket() {
       }
     }
   }
-  // Every route crosses sockets once, so no pass-through continues from one
-  // bridge into the other: no loop.
+  // Every route crosses sockets at most once, so the routes form no loop.
   CHECK_EQ(net->dependencyGraphIsCyclic("pinned"), false);
   delete net;
   BooksimGlobalCleanup();
@@ -226,29 +215,18 @@ void CheckDualSocket() {
 void ExpectBuildError(const char * cfg,
                       const std::vector<std::pair<std::string, std::string> > & ov,
                       const char * expect) {
-  int fds[2];
-  if(pipe(fds) != 0) { CHECK(false); return; }
-  pid_t pid = fork();
-  if(pid == 0) {
-    dup2(fds[1], 1);
-    close(fds[0]);
+  ChildCapture child;
+  if(!child.Start()) { CHECK(false); return; }
+  if(child.InChild()) {
     BookSimConfig config;
     LoadConfig(config, cfg, ov);
-    BooksimGlobalInit(config);
-    Network::New(config, "network_0");
+    BuildPcinet(config, false, false);
     std::cout.flush();
     _exit(0);
   }
-  close(fds[1]);
-  std::string out;
-  char buf[512];
-  ssize_t n;
-  while((n = read(fds[0], buf, sizeof(buf))) > 0) out.append(buf, n);
-  close(fds[0]);
-  int status = 0;
-  waitpid(pid, &status, 0);
+  int status = child.Wait();
   CHECK(WIFEXITED(status) && WEXITSTATUS(status) != 0);
-  if(out.find(expect) == std::string::npos) {
+  if(child.out.find(expect) == std::string::npos) {
     std::cout << "  expected '" << expect << "'" << std::endl;
     CHECK(false);
   }
@@ -271,10 +249,75 @@ void CheckDualSocketErrors() {
   ExpectBuildError(dual, ov, "must be shortest or per_bridge");
 }
 
-// Deadlock-guard case: a full
-// mesh split into domains {0,1} and {2,3}. Every global shortest route is one
-// hop, so the distance-class count is 1, yet the per-bridge routes with key 2
-// close the cycle 0->1->2->3->0. The guard must not depend on the class count.
+// A route filter can put a non-shortest route in the routing table, which
+// distance classes cannot order: the combination is refused at build time.
+void CheckFilterWithClasses() {
+  std::cout << "-- route filter with distance classes" << std::endl;
+  const char * ring = "tests/topo/ring8.cfg";
+  std::vector<std::pair<std::string, std::string> > ov;
+  ov.push_back(std::make_pair("routing_function", "min"));
+  ov.push_back(std::make_pair("pcinet_route_filter", "updown"));
+  ov.push_back(std::make_pair("pcinet_deadlock_avoidance", "vc_classes"));
+  ov.push_back(std::make_pair("buffer_policy", "private"));
+  ExpectBuildError(ring, ov, "only order shortest routes");
+  ov[0].second = "ecmp";
+  ExpectBuildError(ring, ov, "only order shortest routes");
+  // The filter alone leaves no cycle, so auto needs no classes; classes
+  // without a filter build.
+  ov[0].second = "min";
+  ov[2].second = "auto";
+  {
+    BookSimConfig config;
+    LoadConfig(config, ring, ov);
+    PCINet * net = BuildPcinet(config, false, false);
+    CHECK(net != NULL);
+    CHECK_EQ(net->NumVcClasses(), 1);
+    delete net;
+  }
+  ov[1].second = "none";
+  ov[2].second = "vc_classes";
+  {
+    BookSimConfig config;
+    LoadConfig(config, ring, ov);
+    PCINet * net = BuildPcinet(config, false, false);
+    CHECK(net != NULL);
+    CHECK_EQ(net->NumVcClasses(), 4);
+    delete net;
+  }
+}
+
+// cross_once needs one named root per domain. A non-minimal pinned path set
+// stops distance classes only under pinned routing.
+void CheckRootsAndStretch() {
+  std::cout << "-- cross_once roots; path stretch with distance classes" << std::endl;
+  const char * cfg = "tests/topo/mesh2_x8.cfg";
+  std::vector<std::pair<std::string, std::string> > ov;
+  ov.push_back(std::make_pair("pcinet_domain_roots", "{-1}"));
+  ExpectBuildError(cfg, ov, "needs pcinet_domain_roots");
+  ov[0].second = "{2}";
+  ExpectBuildError(cfg, ov, "names no router of domain 1");
+  ov.clear();
+  ov.push_back(std::make_pair("routing_function", "pinned"));
+  ov.push_back(std::make_pair("pcinet_min_tiebreak", "port"));
+  ov.push_back(std::make_pair("pcinet_path_stretch", "2"));
+  ov.push_back(std::make_pair("pcinet_deadlock_avoidance", "vc_classes"));
+  ExpectBuildError(cfg, ov, "pcinet_path_stretch = 2 gives routes");
+  // Under min routing the path set carries no traffic and stops nothing.
+  ov[0].second = "min";
+  ov.push_back(std::make_pair("pcinet_route_filter", "none"));
+  ov.push_back(std::make_pair("buffer_policy", "private"));
+  {
+    BookSimConfig config;
+    LoadConfig(config, cfg, ov);
+    PCINet * net = BuildPcinet(config, false, false);
+    CHECK(net != NULL);
+    delete net;
+  }
+}
+
+// A full mesh split into domains {0,1} and {2,3}: the distance-class count is
+// 1, yet the per-bridge routes with key 2 close the cycle 0->1->2->3->0. The
+// deadlock guard must not depend on the class count.
 void CheckGuardMesh() {
   std::cout << "-- tests/topo/guard_mesh4.cfg, per_bridge" << std::endl;
   const char * cfg = "tests/topo/guard_mesh4.cfg";
@@ -286,7 +329,7 @@ void CheckGuardMesh() {
   ov[2].second = "vc_classes";
   ExpectBuildError(cfg, ov, "only order shortest routes");
 
-  // loopfree and the explicit opt-out build; the path set is as documented.
+  // loopfree and the explicit opt-out build.
   const char * ok_modes[2] = { "loopfree", "none" };
   for(int m = 0; m < 2; ++m) {
     BookSimConfig config;
@@ -313,6 +356,44 @@ void CheckGuardMesh() {
   }
 }
 
+// pcinet_path_stretch with max_paths_per_pair: the cap keeps the front of the
+// uncapped set, shortest route first. On tests/topo/mesh2_x8 a cross-socket
+// pair has the NTB route (one hop) and the root-port and UPI route (three hops).
+void CheckStretchCap() {
+  std::cout << "-- tests/topo/mesh2_x8.cfg, path stretch and cap" << std::endl;
+  std::vector<std::vector<int> > full;
+  for(int cap = 64; cap >= 1; cap = (cap == 64 ? 1 : 0)) {
+    BookSimConfig config;
+    std::vector<std::pair<std::string, std::string> > ov;
+    ov.push_back(std::make_pair("routing_function", "pinned"));
+    ov.push_back(std::make_pair("pcinet_min_tiebreak", "port"));
+    ov.push_back(std::make_pair("pcinet_path_stretch", "8"));
+    std::ostringstream c;
+    c << cap;
+    ov.push_back(std::make_pair("max_paths_per_pair", c.str()));
+    std::string text;
+    PCINet * net = Build(config, "tests/topo/mesh2_x8.cfg", ov, &text);
+    CHECK(net != NULL);
+    if(!net) continue;
+    const bool warned = text.find("WARNING") != std::string::npos;
+    if(cap == 64) {
+      CHECK_EQ(net->NumPaths(0, 4), 2);
+      CHECK(!warned);
+      for(int k = 0; k < net->NumPaths(0, 4); ++k) full.push_back(net->GetPath(0, 4, k).routers);
+      CHECK(full.size() == 2 && full[0].size() == 2 && full[1].size() == 4);   // NTB, then RC0-UPI-RC1
+      CHECK_EQ(net->NumPaths(0, 1), 1);                 // same switch: one route
+    } else {
+      CHECK_EQ(net->NumPaths(0, 4), 1);                 // capped
+      CHECK(warned);                                    // and reported
+      CHECK(!full.empty() && net->GetPath(0, 4, 0).routers == full[0]);   // the shortest one is kept
+      CHECK_EQ(net->NumPaths(4, 0), 1);
+    }
+    CHECK_EQ(net->dependencyGraphIsCyclic("pinned"), false);
+    delete net;
+    BooksimGlobalCleanup();
+  }
+}
+
 // per_bridge holds per pair, with no fallback to other routes when a pair has
 // no single bridge (cross) or no route inside its domain (same).
 void CheckNoFallback() {
@@ -324,19 +405,12 @@ void CheckNoFallback() {
       std::vector<std::pair<std::string, std::string> > ov;
       ov.push_back(std::make_pair("routing_function", "pinned"));
       ov.push_back(std::make_pair("pcinet_cross_domain_paths", pb ? "per_bridge" : "shortest"));
-      LoadConfig(config, cfgs[c], ov);
-      BooksimGlobalInit(config);
-      PCINet * net;
       std::string text;
-      {
-        QuietCout quiet;
-        net = dynamic_cast<PCINet *>(Network::New(config, "network_0"));
-        text = quiet.Text();
-      }
+      PCINet * net = Build(config, cfgs[c], ov, &text);
       CHECK(net != NULL);
       if(!net) continue;
-      // 1 -> 2 needs 1 -> 0 -> 2: it leaves and re-enters domain 1, or (cross)
-      // crosses two bridges. Allowed by default, rejected under per_bridge.
+      // 1 -> 2 needs 1 -> 0 -> 2, which leaves and re-enters a domain or
+      // crosses two bridges: allowed by default, rejected under per_bridge.
       CHECK_EQ(net->NumPaths(1, 2), pb ? 0 : 1);
       CHECK_EQ(net->NumPaths(2, 1), pb ? 0 : 1);
       CHECK_EQ(net->NumPaths(0, 1), 1);               // one bridge: supported
@@ -376,9 +450,7 @@ void CheckSwrrWeights() {
   std::vector<int> huge;                            // pairwise coprime, lcm > 2^40
   huge.push_back(1048573); huge.push_back(1048571); huge.push_back(1048559);
   CHECK(!SwrrWeights(huge, w));
-  // Overflow: the third
-  // product overflows 64 bits; it must be rejected before multiplying, not
-  // wrap to negative weights.
+  // The third product overflows 64 bits: rejected, not wrapped to negative weights.
   std::vector<int> wrap;
   wrap.push_back(1000003); wrap.push_back(1000033); wrap.push_back(1234567891);
   CHECK(!SwrrWeights(wrap, w));
@@ -412,9 +484,8 @@ int main() {
   cases[4].diagonal.insert(std::make_pair(0, 2));
   cases[4].diagonal.insert(std::make_pair(1, 3));
 
-  // Generated (utils/gen_topology.py): an 8-switch ring, where the opposite
-  // switch is 4 hops away both ways, and a 4-switch full mesh (1 hop, no
-  // pass-throughs at all).
+  // An 8-switch ring (the opposite switch is 4 hops away both ways) and a
+  // 4-switch full mesh (every pair 1 hop).
   TopoCase ring8;
   ring8.cfg = "tests/topo/ring8.cfg"; ring8.pinned_cyclic = true; ring8.min_cyclic = true;
   for(int r = 0; r < 4; ++r) ring8.diagonal.insert(std::make_pair(r, r + 4));
@@ -423,11 +494,9 @@ int main() {
   mesh4.cfg = "tests/topo/full_mesh4.cfg"; mesh4.pinned_cyclic = false;
   cases.push_back(mesh4);
 
-  // Topologies whose switch graph has cycles but whose routes form no cycle
-  // of pass-throughs. Leaf pairs of a spine-leaf have one path per
-  // spine; the ring + chord SW1-SW3 keeps two paths only for SW0-SW2. Paths
-  // between the GPU-less spines must not be enumerated: they would make the
-  // pinned graph look cyclic.
+  // Cyclic switch graphs whose routes form no cycle. Leaf pairs of a
+  // spine-leaf have one path per spine; the ring + chord SW1-SW3 keeps two
+  // paths only for SW0-SW2. Paths between the GPU-less spines are not enumerated.
   TopoCase sl22;
   sl22.cfg = "tests/topo/spineleaf22.cfg";
   sl22.diagonal.insert(std::make_pair(2, 3));
@@ -446,8 +515,11 @@ int main() {
   CheckTruncation();
   CheckDualSocket();
   CheckDualSocketErrors();
+  CheckFilterWithClasses();
+  CheckRootsAndStretch();
   CheckGuardMesh();
   CheckNoFallback();
+  CheckStretchCap();
   CheckSwrrWeights();
   return TestSummary("test_pcinet_paths");
 }

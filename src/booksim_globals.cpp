@@ -26,14 +26,8 @@
  SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
-/*booksim_globals.cpp
- *
- * Definitions of the process-wide globals declared in globals.hpp.
- *
- * Upstream BookSim defines these in main.cpp. They live here so that the
- * simulator can be archived into libbooksim.a without dragging in main(),
- * which lets it be embedded in another program (see engine/booksim_engine.hpp).
- * main.cpp is still the only caller for the standalone booksim binary.
+/* Definitions of the process-wide globals declared in globals.hpp.
+ * Kept out of main.cpp so the simulator can be linked as a library.
  */
 
 #include <iostream>
@@ -47,7 +41,7 @@
 /* the current traffic manager instance */
 TrafficManager * trafficManager = NULL;
 
-int GetSimTime() {
+SimTime GetSimTime() {
   return trafficManager->getTime();
 }
 

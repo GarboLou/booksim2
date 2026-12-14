@@ -414,8 +414,8 @@ int BufferState::FeedbackSharedBufferPolicy::_ComputeMaxSlots(int vc) const
 {
   int max_slots = _occupancy_limit[vc];
   if(!_flit_sent_time[vc].empty()) {
-    int min_rtt = GetSimTime() - _flit_sent_time[vc].front();
-    int rtt = _ComputeRTT(vc, min_rtt);
+    SimTime min_rtt = GetSimTime() - _flit_sent_time[vc].front();
+    int rtt = _ComputeRTT(vc, (int)min_rtt);
     int limit = _ComputeLimit(rtt);
     max_slots = min(max_slots, limit);
   }
@@ -426,7 +426,7 @@ void BufferState::FeedbackSharedBufferPolicy::FreeSlotFor(int vc)
 {
   SharedBufferPolicy::FreeSlotFor(vc);
   assert(!_flit_sent_time[vc].empty());
-  int const last_rtt = GetSimTime() - _flit_sent_time[vc].front();
+  SimTime const last_rtt = GetSimTime() - _flit_sent_time[vc].front();
 #ifdef DEBUG_FEEDBACK
   cerr << FullName() << ": Probe for VC "
        << vc << " came back after "
@@ -435,7 +435,7 @@ void BufferState::FeedbackSharedBufferPolicy::FreeSlotFor(int vc)
 #endif
   _flit_sent_time[vc].pop();
   
-  int rtt = _ComputeRTT(vc, last_rtt);
+  int rtt = _ComputeRTT(vc, (int)last_rtt);
 #ifdef DEBUG_FEEDBACK
   int old_rtt = _round_trip_time[vc];
   if(rtt != old_rtt) {
@@ -565,6 +565,7 @@ BufferState::BufferState( const Configuration& config, Module *parent, const str
   _whole_tlp    = _pcie.enabled && (config.GetInt("whole_tlp") > 0);
   _tlp_overhead = config.GetInt("pcie_tlp_overhead_bytes");
   _flit_bytes   = config.GetInt("flit_bytes");
+  _mps_bytes    = config.GetInt("pcie_mps");
 
 #ifdef TRACK_BUFFERS
   _classes = config.GetInt("classes");
@@ -655,10 +656,22 @@ bool BufferState::CanAdmitTLP( Flit const * f ) const
     Error("pcie_credits = 1 needs every flow to have a PCIe type (P, NP or Cpl); "
           "set pcie_default_class or tag the flow");
   }
-  if(_pcie.hdr[t] >= 0 && _pcie_hdr_used[t] + 1 > _pcie.hdr[t]) return false;
-  if(_pcie.data[t] >= 0 &&
-     _pcie_data_used[t] + PcieDataUnits(f->pcie_payload) > _pcie.data[t]) return false;
-  return true;
+  return _PcieHasRoom(t, f->pcie_payload);
+}
+
+bool BufferState::AtCreditLimit( unsigned types ) const
+{
+  if(!_pcie.enabled) {
+    // Without PCIe credits the limit is reached when no VC has a free flit slot.
+    for(int vc = 0; vc < _vcs; ++vc) {
+      if(!IsFullFor(vc)) return false;
+    }
+    return true;
+  }
+  for(int t = 0; t < PCIE_NUM_TYPES; ++t) {
+    if((types & (1u << t)) && !_PcieHasRoom(t, _mps_bytes)) return true;
+  }
+  return false;
 }
 
 bool BufferState::PcieCreditsIdle( ) const
@@ -686,8 +699,7 @@ void BufferState::SendingFlit( Flit const * const f )
   _buffer_policy->SendingFlit(f);
 
   if(_pcie.enabled && f->head) {
-    // The sender checked CanAdmitTLP before choosing this flit; failing here
-    // means a path skipped the check.
+    // The sender must have checked CanAdmitTLP before choosing this flit.
     if(!CanAdmitTLP(f)) {
       Error("TLP sent without enough PCIe header/data credits");
     }

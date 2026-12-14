@@ -1,17 +1,13 @@
 #!/usr/bin/env python3
 """Generate PCINet topology + matching booksim config files parametrically.
 
-PCINet's adjacency-list grammar (see src/networks/pcinet.cpp) is already
-fully general -- arbitrary switches, GPUs, NTB-tagged links, no built-in
-port-count cap. This generator turns a small parameter set (switch count,
-GPUs per switch, a switch-interconnect family, which links are NTB, a port
-budget) into a valid instance of that grammar, generalizing the five
-hand-authored examples in runfiles/pcie_simai_*.txt to variable switch/GPU
-counts. The port budget (a switch's total radix = GPU ports + inter-switch
-ports) is enforced here, before any file is written -- BookSim itself never
-caps a switch's radix.
+Turns a small parameter set (switch count, GPUs per switch, a
+switch-interconnect family, which links are NTB, a port budget) into a
+topology in PCINet's adjacency-list grammar (see src/networks/pcinet.cpp).
+The port budget (GPU ports + inter-switch ports of a switch) is enforced
+here, before any file is written; BookSim never caps a switch's radix.
 
-Grammar clauses emitted (see src/networks/pcinet.cpp's header comment):
+Grammar clauses emitted:
     router <r> node <n> [port_type ...] [domain <d>] [lat <l>] [gen <g> width <w> | bw_gbps <f> | cpf <n>]
     router <r> router <r2> [port_type ...] [link_type ...] [lat <l>] [gen/width|bw_gbps|cpf]
     router <r> domain <d>
@@ -57,8 +53,7 @@ NODE_WIDTH = 16
 
 class TopologyModel:
     """In-memory model: switches, their GPU counts/domain, and inter-switch
-    edges. Shared representation between the family builders, the .txt/.cfg
-    emitters, and (as a library import) the sweep driver / placement search."""
+    edges. Also imported by the sweep driver and the placement search."""
 
     def __init__(self, num_switches):
         self.num_switches = num_switches
@@ -152,9 +147,7 @@ def _is_ntb(ntb_set, u, v):
     return (u, v) in ntb_set or (v, u) in ntb_set
 
 
-# ---------------------------------------------------------------------------
 # Family builders. Each returns a fully-populated TopologyModel.
-# ---------------------------------------------------------------------------
 
 def build_flat(args):
     if args.switches != 1:
@@ -172,11 +165,8 @@ def _grid_dims(switches, grid_arg, default_shape):
             sys.exit("--grid %s doesn't multiply to --switches %d" % (grid_arg, switches))
         return rows, cols
     if default_shape == "ring":
-        # ring_torus's default meaning is a literal ring of switches, not a
-        # square torus -- that's what runfiles/pcie_simai_ring_torus.txt is,
-        # and it's a genuinely different topology from a 2x2 (or larger)
-        # square torus. Pass --grid explicitly to get a true multi-dimensional
-        # torus instead.
+        # ring_torus defaults to a plain ring of switches (as runfiles/pcie_simai_ring_torus.txt);
+        # pass --grid for a true multi-dimensional torus.
         return 1, switches
     # mesh_grid: closest-to-square factorization
     best = (1, switches)
@@ -207,9 +197,7 @@ def build_grid(args, torus):
                 raw_edges.append((idx(r, c), idx(r + 1, c)))
             elif torus and rows > 2:
                 raw_edges.append((idx(r, c), idx(0, c)))
-    # de-dup (a 1xN or Nx1 grid with torus=True is a plain ring; the two loops
-    # above would otherwise emit the wraparound edge twice for a 1-row/1-col
-    # grid since both the "row" and "col" wraparound branches fire)
+    # de-dup: a 1xN or Nx1 torus is a plain ring, and its wraparound edge could be emitted twice
     raw_edges = sorted(set(tuple(sorted(e)) for e in raw_edges))
 
     bw = _parse_bw_spec(args)
@@ -260,7 +248,7 @@ def build_tree(args, ntb_default):
 
     bw = _parse_bw_spec(args)
     root_leaf_pt = "downstream"
-    # root-leaf uplinks: always transparent, never NTB (matches the reference examples)
+    # root-leaf uplinks: always transparent, never NTB
     for root in range(D):
         for k in range(leaves_per_root):
             leaf = D + root * leaves_per_root + k
@@ -339,10 +327,6 @@ def build_topology(args):
     return model
 
 
-# ---------------------------------------------------------------------------
-# Emission
-# ---------------------------------------------------------------------------
-
 def emit_topology_text(model, node_lat):
     lines = []
     ranges = model.node_ranges()
@@ -383,10 +367,6 @@ def write_files(model, out_prefix, node_lat):
         f.write(emit_cfg_text(txt_path))
     return txt_path, cfg_path
 
-
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__,

@@ -69,6 +69,33 @@ void StorageBound() {
     }
     CHECK(flits <= bound);
   }
+  // With header-only TLPs (read requests: a header credit, no data credit, one
+  // flit): one full TLP and 15 requests fit 16 + 16 credits and hold 20 flits.
+  CHECK(PcieStorageFlits(16, 16, 256, 24, 64, true) >= 5 + 15);
+  CHECK_EQ(PcieStorageFlits(16, -1, 256, 24, 64, true), 16 * 5);
+  // Without a header limit nothing bounds the requests.
+  CHECK(PcieStorageFlits(-1, 16, 256, 24, 64, true) > 1000000);
+  CHECK(PcieStorageFlits(-1, -1, 256, 24, 64, true) > 1000000);
+  // Never smaller than the pool of a run without requests.
+  CHECK_EQ(PcieStorageFlits(32, 64, 256, 24, 64, true), PcieStorageFlits(32, 64, 256, 24, 64));
+  for(int trial = 0; trial < 4000; ++trial) {
+    const int flit_bytes = (trial % 2) ? 64 : 32;
+    int hdr = 1 + rand() % 40, units = 16 + rand() % 400;
+    int bound = PcieStorageFlits(hdr, units, 256, 24, flit_bytes, true);
+    CHECK(bound >= PcieStorageFlits(hdr, units, 256, 24, flit_bytes));
+    int h = 0, u = 0, flits = 0;
+    const int zero_share = rand() % 4;          // how often a TLP is header-only
+    while(true) {
+      int p = (rand() % 4 < zero_share) ? 0 : 1 + rand() % 256;
+      if(trial % 3 == 0 && p > 0) p = 41 + rand() % 4;   // the payloads that add most flits per credit
+      if(h + 1 > hdr || u + PcieDataUnits(p) > units) {
+        if(p == 0 || h + 1 > hdr) break;
+        p = 0;                                   // out of data credits: fill up with requests
+      }
+      ++h; u += PcieDataUnits(p); flits += Flits(p, 24, flit_bytes);
+    }
+    CHECK(flits <= bound);
+  }
 }
 
 BookSimConfig * Vc0Config() {
@@ -128,33 +155,106 @@ void Derivation() {
   delete c;
 }
 
-// Run ApplyPcieCreditConfig in a child; it must exit nonzero with `expect`
-// in its message.
+void SetTestCredits(BookSimConfig & c) {
+  c.Assign("pcie_ph", 32);   c.Assign("pcie_pd_bytes", 8192);
+  c.Assign("pcie_nph", 32);  c.Assign("pcie_npd_bytes", 1024);
+  c.Assign("pcie_cplh", 0);  c.Assign("pcie_cpld_bytes", 0);
+}
+
+// Per-link credits change one type's pools in a copy of the configuration; the
+// original and the other types are untouched.
+void LinkOverride() {
+  BookSimConfig * c = Vc0Config();
+  SetTestCredits(*c);
+  {
+    QuietCout q;
+    ApplyPcieCreditConfig(*c);
+  }
+  const std::vector<int> base = c->GetIntArray("private_buf_size");
+  CHECK_EQ(base[0], PcieStorageFlits(32, 512, 256, 24, 64));
+
+  int type = -1; bool is_data = false;
+  CHECK(PcieCreditAttribute("ph", type, is_data));        CHECK_EQ(type, PCIE_P);   CHECK(!is_data);
+  CHECK(PcieCreditAttribute("pd_bytes", type, is_data));  CHECK_EQ(type, PCIE_P);   CHECK(is_data);
+  CHECK(PcieCreditAttribute("nph", type, is_data));       CHECK_EQ(type, PCIE_NP);  CHECK(!is_data);
+  CHECK(PcieCreditAttribute("npd_bytes", type, is_data)); CHECK_EQ(type, PCIE_NP);  CHECK(is_data);
+  CHECK(PcieCreditAttribute("cplh", type, is_data));      CHECK_EQ(type, PCIE_CPL); CHECK(!is_data);
+  CHECK(PcieCreditAttribute("cpld_bytes", type, is_data));CHECK_EQ(type, PCIE_CPL); CHECK(is_data);
+  CHECK(!PcieCreditAttribute("pcie_ph", type, is_data));
+  CHECK(!PcieCreditAttribute("lat", type, is_data));
+
+  PcieLinkCredits lc;
+  CHECK(!lc.Any());
+  lc.hdr[PCIE_P] = 64;
+  lc.data_bytes[PCIE_P] = 16384;
+  CHECK(lc.Any());
+  Configuration port = *c;
+  {
+    QuietCout q;
+    ApplyPcieLinkCredits(port, lc, "test link");
+  }
+  CHECK_EQ(port.GetInt("pcie_ph"), 64);
+  CHECK_EQ(port.GetInt("pcie_pd_bytes"), 16384);
+  CHECK_EQ(port.GetInt("pcie_nph"), 32);                 // not given: kept
+  const std::vector<int> over = port.GetIntArray("private_buf_size");
+  CHECK_EQ(over.size(), 3u);
+  CHECK_EQ(over[0], PcieStorageFlits(64, 1024, 256, 24, 64));
+  CHECK_EQ(over[1], base[1]);
+  CHECK_EQ(over[2], base[2]);
+  CHECK_EQ(port.GetInt("buf_size"), over[0] + over[1] + over[2]);
+  CHECK_EQ(port.GetStr("private_buf_start_vc"), c->GetStr("private_buf_start_vc"));
+  CHECK(CheckPoolsMatchTypes(port).empty());
+  // The original configuration is unchanged.
+  CHECK_EQ(c->GetInt("pcie_ph"), 32);
+  CHECK_EQ(c->GetIntArray("private_buf_size")[0], base[0]);
+  delete c;
+}
+
+// The child must have exited nonzero with `expect` in what it printed.
+void ExpectChildError(ChildCapture & child, const char * expect) {
+  int status = child.Wait();
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) != 0);
+  if(child.out.find(expect) == std::string::npos) {
+    std::cout << "  expected '" << expect << "' in: " << child.out;
+    CHECK(false);
+  }
+}
+
+// ApplyPcieLinkCredits on an invalid value exits with a message.
+void ExpectLinkError(int hdr, int data_bytes, int pcie_credits, const char * expect) {
+  ChildCapture child;
+  if(!child.Start()) { CHECK(false); return; }
+  if(child.InChild()) {
+    BookSimConfig * c = Vc0Config();
+    SetTestCredits(*c);
+    ApplyPcieCreditConfig(*c);
+    c->Assign("pcie_credits", pcie_credits);
+    PcieLinkCredits lc;
+    lc.hdr[PCIE_P] = hdr;
+    lc.data_bytes[PCIE_P] = data_bytes;
+    ApplyPcieLinkCredits(*c, lc, "test link");
+    _exit(0);
+  }
+  ExpectChildError(child, expect);
+}
+
+void LinkErrors() {
+  ExpectLinkError(64, 1000, 1, "multiple of 16");
+  ExpectLinkError(64, 128, 1, "cannot admit even one full TLP");
+  ExpectLinkError(64, 16384, 0, "need pcie_credits = 1");
+}
+
+// ApplyPcieCreditConfig on an invalid configuration exits with a message.
 void ExpectConfigError(void (*setup)(BookSimConfig &), const char * expect) {
-  int fds[2];
-  if(pipe(fds) != 0) { CHECK(false); return; }
-  pid_t pid = fork();
-  if(pid == 0) {
-    dup2(fds[1], 1);
-    close(fds[0]);
+  ChildCapture child;
+  if(!child.Start()) { CHECK(false); return; }
+  if(child.InChild()) {
     BookSimConfig * c = Vc0Config();
     setup(*c);
     ApplyPcieCreditConfig(*c);
     _exit(0);
   }
-  close(fds[1]);
-  std::string out;
-  char buf[512];
-  ssize_t n;
-  while((n = read(fds[0], buf, sizeof(buf))) > 0) out.append(buf, n);
-  close(fds[0]);
-  int status = 0;
-  waitpid(pid, &status, 0);
-  CHECK(WIFEXITED(status) && WEXITSTATUS(status) != 0);
-  if(out.find(expect) == std::string::npos) {
-    std::cout << "  expected '" << expect << "' in: " << out;
-    CHECK(false);
-  }
+  ExpectChildError(child, expect);
 }
 
 void SetBufSize(BookSimConfig & c)      { c.Assign("buf_size", 64); }
@@ -164,9 +264,16 @@ void SetOverlap(BookSimConfig & c)      { c.Assign("read_request_begin_vc", 4); 
 void SetNoOutputBuf(BookSimConfig & c)  { c.Assign("output_buffer_size", -1); }
 void SetPrivate(BookSimConfig & c)      { c.Assign("buffer_policy", std::string("private")); }
 void SetSpeedup(BookSimConfig & c)      { c.Assign("output_speedup", 2); }
+// whole_tlp needs room for a whole TLP (5 flits here) on one VC.
+void SetCapBelowTlp(BookSimConfig & c) {
+  c.Assign("buffer_policy", std::string("limited"));
+  c.Assign("whole_tlp", 1);
+  c.Assign("max_held_slots", 4);
+}
 
 void ConfigErrors() {
   ExpectConfigError(SetBufSize, "remove them");
+  ExpectConfigError(SetCapBelowTlp, "max_held_slots >= 5 flits");
   ExpectConfigError(SetOddData, "multiple of 16");
   ExpectConfigError(SetTinyData, "cannot admit even one full TLP");
   ExpectConfigError(SetOverlap, "overlap");
@@ -215,8 +322,7 @@ void Send(BufferState & bs, const std::vector<Flit *> & tlp) {
 }
 
 void WholeTlpAdmission() {
-  // Small header and data limits (2 headers, 20 data credits); private storage large
-  // enough that only protocol credits bind.
+  // 2 header and 20 data credits; storage is large enough that only the credits bind.
   BookSimConfig c;
   c.Assign("num_vcs", 4);
   c.Assign("vc_buf_size", 256);
@@ -355,6 +461,8 @@ int main() {
   StorageBound();
   Derivation();
   ConfigErrors();
+  LinkOverride();
+  LinkErrors();
   WholeTlpAdmission();
   Conservation();
   NoqSlice();

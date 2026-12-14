@@ -28,6 +28,7 @@
 #ifndef _ALLOCATOR_HPP_
 #define _ALLOCATOR_HPP_
 
+#include "globals.hpp"
 #include <string>
 #include <map>
 #include <set>
@@ -51,8 +52,8 @@ public:
   struct sRequest {
     int port;
     int label;
-    int in_pri;
-    int out_pri;
+    Priority in_pri;
+    Priority out_pri;
   };
 
   Allocator( Module *parent, const string& name,
@@ -64,7 +65,7 @@ public:
   virtual bool ReadRequest( sRequest &req, int in, int out ) const = 0;
 
   virtual void AddRequest( int in, int out, int label = 1, 
-			   int in_pri = 0, int out_pri = 0 );
+			   Priority in_pri = 0, Priority out_pri = 0 );
   virtual void RemoveRequest( int in, int out, int label = 1 ) = 0;
   
   virtual void Allocate( ) = 0;
@@ -106,7 +107,7 @@ public:
   bool ReadRequest( sRequest &req, int in, int out ) const;
 
   void AddRequest( int in, int out, int label = 1, 
-		   int in_pri = 0, int out_pri = 0 );
+		   Priority in_pri = 0, Priority out_pri = 0 );
   void RemoveRequest( int in, int out, int label = 1 );
 
   bool OutputHasRequests( int out ) const;
@@ -142,7 +143,7 @@ public:
   bool ReadRequest( sRequest &req, int in, int out ) const;
 
   void AddRequest( int in, int out, int label = 1, 
-		   int in_pri = 0, int out_pri = 0 );
+		   Priority in_pri = 0, Priority out_pri = 0 );
   void RemoveRequest( int in, int out, int label = 1 );
   
   bool OutputHasRequests( int out ) const;

@@ -41,8 +41,8 @@ protected:
   int _max_outstanding;
   int _batch_size;
   int _batch_count;
-  int _last_id;
-  int _last_pid;
+  long long _last_id;
+  long long _last_pid;
 
   Stats * _batch_time;
   double _overall_min_batch_time;

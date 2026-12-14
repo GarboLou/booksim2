@@ -2,42 +2,33 @@
 """utils/gen_dual_socket.py --mesh and --gen/--width, end to end through
 booksim_flowtest (4 switches, placement B, UPI cpf 2):
 
-  1. With --gen 4 --width 8 every PCIe link parses at 4 cycles/flit
-     (15.75 GB/s rounds to 16), and UPI keeps its own cpf 2.
-  2. One TLP crosses the expected switches (RCs count): G2 -> G6 takes
-     SW2-RC0... in the plain tree (6), SW2-SW0-SW1-SW3 with the NTB (4), and
-     only SW2-SW3 in the mesh (2, the lower NTB); G0 -> G4 takes 4 / 2 / 2.
-  3. A 1 MiB flow on one switch runs at 12.8 B/cycle under Gen4 x8 (256 B
-     per 5-flit TLP at 4 cycles/flit) and at 51.2 without --gen.
+  1. With --gen 4 --width 8 every PCIe link parses at 4 cycles/flit, and UPI
+     keeps its own cpf 2.
+  2. One TLP crosses the expected number of switches (RCs count) in the plain
+     tree, with the NTB and in the mesh.
+  3. A 1 MiB flow on one switch runs at 12.8 B/cycle under Gen4 x8 and at
+     51.2 without --gen.
   4. Bad combinations are refused.
-  5. pcinet_min_tiebreak on the mesh, with G0 -> G6 and G2 -> G4 (1 MiB each)
-     at once: port (default) sends both diagonals over the upper NTB, so they
-     share it and take twice as long; cross_first crosses each at its own
-     level (SW0-SW1 and SW2-SW3), so both run at link rate, and the min
-     dependency graph stays acyclic; G0 -> G6 then shares SW0-SW1 with
-     G1 -> G4. Bad settings are refused.
-  6. --fabric-width 16 with --gen 4 --width 8: GPU ports stay at cpf 4, root
-     ports, switch-to-switch links and NTBs parse at cpf 2 (31.5 GB/s rounds
-     to 32). G0 -> G4 and G1 -> G5 (1 MiB each) share the upper NTB, so they
-     take twice as long as one alone with an x8 fabric and as long as one
-     alone with x16. --fabric-width without --gen/--width is refused.
-  7. --gpu-switches: 0,0,2,2,1,1,3,3 writes placement B's topology and
-     2,2,2,2,3,3,3,3 placement A's (all but the header). With
-     0,1,2,3,0,1,2,3 on the mesh, G0 -> G4 stays on SW0 (1 switch), G0 -> G1
-     crosses the upper NTB (2) and G0 -> G3 is a diagonal (3). Wrong counts,
-     out-of-range switches and --placement with it are refused.
+  5. pcinet_min_tiebreak on the mesh: port (default) sends both diagonals
+     over the upper NTB; cross_first crosses each at its own level and the
+     min dependency graph stays acyclic. Bad settings are refused.
+  6. --fabric-width 16 with --gen 4 --width 8: GPU ports stay at cpf 4,
+     fabric links parse at cpf 2, and two x8 flows share an x16 NTB at full
+     rate. --fabric-width without --gen/--width is refused.
+  7. --gpu-switches reproduces placements A and B and gives the expected
+     routes for a custom placement. Bad lists are refused.
 
     tests/gen_dual_socket_check.py --bin src/tools/booksim_flowtest
 """
 
 import argparse
 import os
-import re
 import subprocess
 import sys
 import tempfile
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+from flowtest_util import ROOT, flowtest, link_cpfs, stat
+
 GEN = os.path.join(ROOT, "utils", "gen_dual_socket.py")
 
 
@@ -47,44 +38,6 @@ def generate(tmp, name, extra, placement="B"):
     cmd += extra
     subprocess.run(cmd, cwd=ROOT, check=True, capture_output=True, text=True)
     return os.path.join(tmp, name + ".cfg")
-
-
-def flowtest(args, tmp, cfg, flows, overrides=(), expect_ok=True):
-    trace = os.path.join(tmp, "t.trace")
-    with open(trace, "w") as f:
-        for i, (s, d, b) in enumerate(flows):
-            f.write("%d %d %d %d\n" % (i, s, d, b))
-    out = subprocess.run([args.bin, cfg, trace] + list(overrides), cwd=ROOT, capture_output=True,
-                         text=True, timeout=args.timeout)
-    if not expect_ok:
-        return out
-    if out.returncode != 0 or not re.search(r"^OK$", out.stdout, re.M):
-        sys.exit("FAIL: %s %s did not complete\n%s" % (cfg, flows, out.stdout[-2000:]))
-    return out.stdout
-
-
-def link_cpfs(text):
-    """{(a, b): cpf} for router-router links and {('n', node): cpf} for GPU ports,
-    from pcinet's parse listing."""
-    cpf, head = {}, None
-    for line in text.splitlines():
-        m = re.match(r"^Router (\d+)", line)
-        if m:
-            head = int(m.group(1))
-            continue
-        m = re.match(r"^\s+Router (\d+) lat \d+ port_type \d+ cpf (\d+)", line)
-        if m and head is not None:
-            cpf[(head, int(m.group(1)))] = int(m.group(2))
-        m = re.match(r"^\s+Node (\d+) lat \d+ cpf (\d+)", line)
-        if m:
-            cpf[("n", int(m.group(1)))] = int(m.group(2))
-        if line.startswith("====") and "Node to Router" in line:
-            break
-    return cpf
-
-
-def stat(text, key):
-    return float(re.search(r"^%s\s+(\S+)" % key, text, re.M).group(1))
 
 
 def main():

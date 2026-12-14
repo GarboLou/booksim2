@@ -48,7 +48,7 @@ public:
   struct tWaiting {
     int  input;
     int  vc;
-    int  id;
+    long long id;
     int  pres;
     bool watch;
   };
@@ -120,7 +120,7 @@ class EventRouter : public Router {
     bool head;
     bool tail;
     
-    int  id;    // debug
+    long long id;    // debug
     bool watch; // debug
   };
 
@@ -133,7 +133,7 @@ class EventRouter : public Router {
     int  src_vc;
     int  dst_vc;
 
-    int  id;    // debug
+    long long id;    // debug
     bool watch; // debug
   };
 

@@ -9,3 +9,6 @@ y.tab.h
 !/tests/*.hpp
 libbooksim.a
 /tools/booksim_flowtest
+/tools/pcinet_dump_paths
+/tools/pcinet_path_links
+/tools/pcinet_paths

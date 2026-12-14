@@ -34,6 +34,7 @@
 #ifndef _MATRIX_ARB_HPP_
 #define _MATRIX_ARB_HPP_
 
+#include "globals.hpp"
 #include <vector>
 
 #include "arbiter.hpp"
@@ -60,9 +61,9 @@ public:
 
   // Arbitrate amongst requests. Returns winning input and 
   // updates pointers to metadata when valid pointers are passed
-  virtual int Arbitrate( int* id = 0, int* pri = 0) ;
+  virtual int Arbitrate( int* id = 0, Priority* pri = 0) ;
 
-  virtual void AddRequest( int input, int id, int pri ) ;
+  virtual void AddRequest( int input, int id, Priority pri ) ;
 
   virtual void Clear();
 

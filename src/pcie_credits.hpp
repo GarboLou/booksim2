@@ -6,14 +6,11 @@
  LICENSE.md.
 */
 
-// PCIe VC0 credit model.
-//
-// Real PCIe VC0 has, per link direction, separate Posted / Non-Posted /
-// Completion pools of header credits (one per TLP) and data credits (16 B
-// each). Here each type owns a contiguous BookSim VC range (one internal
-// queue per egress under NOQ) whose flit storage is one shared pool, and,
-// with pcie_credits = 1, whole TLPs are admitted against header and data
-// credits kept separately from that physical flit accounting.
+// PCIe VC0 credit model. Each link direction has separate Posted, Non-Posted
+// and Completion pools of header credits (one per TLP) and data credits
+// (16 B each). Each type owns a contiguous BookSim VC range. With
+// pcie_credits = 1, whole TLPs are admitted against these credits, which are
+// kept apart from the flit-slot accounting.
 
 #ifndef _PCIE_CREDITS_HPP_
 #define _PCIE_CREDITS_HPP_
@@ -59,25 +56,49 @@ struct PcieCreditLimits {
 };
 PcieCreditLimits ReadPcieCreditLimits( const Configuration & config );
 
-// Data credits a payload consumes: one per started 16 B.
-inline int PcieDataUnits( int payload_bytes ) { return (payload_bytes + 15) / 16; }
+// One data credit covers this many payload bytes.
+const int kPcieDataCreditBytes = 16;
 
-// How a TLP's data credits come back as its flits leave an input queue. The
-// overhead sits at the front of the first flit and the payload follows; flit
-// i returns the 16 B units its bytes complete, and the tail returns the rest,
-// including the final partial unit. Sums to PcieDataUnits(payload_bytes).
+// Data credits a payload consumes: one per started 16 B.
+inline int PcieDataUnits( int payload_bytes ) {
+  return (payload_bytes + kPcieDataCreditBytes - 1) / kPcieDataCreditBytes;
+}
+
+// Data credits each flit of a TLP returns when it leaves an input queue. The
+// overhead sits at the front of the first flit; flit i returns the 16 B units
+// its bytes complete and the tail returns the rest. Sums to PcieDataUnits.
 vector<int> PcieDataReturns( int payload_bytes, int overhead_bytes, int flit_bytes,
                              int flits );
 
-// pcie_credits = 1: validate, then derive the storage keys (private_bufs,
-// private_buf_size/start_vc/end_vc, buf_size) so each type's flit storage
-// holds whatever its credits can admit and never binds first. Prints the
-// storage budget. Exits with a message on an invalid or conflicting
-// configuration. Does nothing when pcie_credits = 0.
+// pcie_credits = 1: validates the configuration, then derives the storage
+// keys so each type's flit storage never binds before its credits. Exits with
+// a message on an invalid configuration. Does nothing when pcie_credits = 0.
 void ApplyPcieCreditConfig( Configuration & config );
 
-// Flit storage that can never bind before the protocol credits do. Exposed
-// for the unit test.
-int PcieStorageFlits( int hdr, int data_units, int mps, int overhead_bytes, int flit_bytes );
+// Flit storage that can never bind before the protocol credits do.
+// header_only: the pool also holds TLPs without payload (read requests),
+// which take no data credit.
+int PcieStorageFlits( int hdr, int data_units, int mps, int overhead_bytes, int flit_bytes,
+                      bool header_only = false );
+
+// Credits of one link direction, from the pcinet link attributes ph,
+// pd_bytes, nph, npd_bytes, cplh, cpld_bytes. Units as the pcie_* keys,
+// 0 = infinite, -1 = not given (keep the configuration's value).
+struct PcieLinkCredits {
+  int hdr[PCIE_NUM_TYPES];
+  int data_bytes[PCIE_NUM_TYPES];
+  PcieLinkCredits();
+  bool Any() const;
+};
+
+// True when attr is one of the six per-link credit attributes. Sets its type
+// and whether it is the data pool (else the header pool).
+bool PcieCreditAttribute( const string & attr, int & type, bool & is_data );
+
+// Writes one link direction's credits into port_config (a copy of the
+// configuration ApplyPcieCreditConfig was run on) and re-derives the storage
+// keys. `where` names the link in messages. Exits when pcie_credits = 0.
+void ApplyPcieLinkCredits( Configuration & port_config, const PcieLinkCredits & credits,
+                           const string & where );
 
 #endif

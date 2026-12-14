@@ -118,7 +118,7 @@ bool BatchTrafficManager::_SingleSim( )
     _last_id = -1;
     _last_pid = -1;
     _sim_state = running;
-    int start_time = _time;
+    SimTime start_time = _time;
     bool batch_complete;
     cout << "Sending batch " << batch_index + 1 << " (" << _batch_size << " packets)..." << endl;
     do {
@@ -136,7 +136,7 @@ bool BatchTrafficManager::_SingleSim( )
     } while(!batch_complete);
     cout << "Batch injected. Time used is " << _time - start_time << " cycles." << endl;
 
-    int sent_time = _time;
+    SimTime sent_time = _time;
     cout << "Waiting for batch to complete..." << endl;
 
     int empty_steps = 0;

@@ -28,6 +28,7 @@
 #ifndef _PRIO_ARB_HPP_
 #define _PRIO_ARB_HPP_
 
+#include "globals.hpp"
 #include <list>
 
 #include "module.hpp"
@@ -42,7 +43,7 @@ protected:
   struct sRequest {
     int in;
     int label;
-    int pri;
+    Priority pri;
   };
 
   list<sRequest> _requests;
@@ -56,7 +57,7 @@ public:
 
   void Clear( );
 
-  void AddRequest( int in, int label = 0, int pri = 0 );
+  void AddRequest( int in, int label = 0, Priority pri = 0 );
   void RemoveRequest( int in, int label = 0 );
 
   int Match( ) const;

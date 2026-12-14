@@ -38,23 +38,10 @@
 
 class PCINet;
 
-// An externally driven TrafficManager.
-//
-// Stock BookSim generates its own traffic from a TrafficPattern and runs its own
-// convergence loop. Neither is wanted here: the workload is a list of explicit
-// (src, dst, bytes) transfers with dependencies between them -- a collective
-// communication schedule -- and the caller owns the clock so it can interleave
-// BookSim cycles with another simulator's event queue.
-//
-// So this subclass:
-//   * disables synthetic injection entirely (_empty_network),
-//   * exposes Step() to advance exactly one cycle,
-//   * accepts flows via InjectFlow() and packetizes them lazily,
-//   * reports two completion events per flow, matching what ASTRA-sim's
-//     AstraNetworkAPI expects: "the last byte left the source" (send) and
-//     "the last byte arrived at the destination" (recv).
-//
-// BookSim knows only packets and flits; "flow" is entirely this class's notion.
+// An externally driven TrafficManager. The caller owns the clock (Step) and
+// injects explicit (src, dst, bytes) flows; synthetic injection is off.
+// Each flow reports two events: the last byte left the source (send) and the
+// last byte reached the destination (recv).
 class FlowTrafficManager : public TrafficManager {
 
 public:
@@ -63,32 +50,29 @@ public:
   static const FlowId kInvalidFlow = ~0ull;
 
   // Fired after the cycle in which the event happened, never from inside
-  // _Step(). See _DrainCompletions() for why.
+  // _Step(). time is in cycles.
   typedef void (*FlowCallback)(FlowId id, void * user, unsigned long long time,
                                void * ctx);
 
   FlowTrafficManager( const Configuration & config, const vector<Network *> & net );
   virtual ~FlowTrafficManager( );
 
-  // Advance the simulation by exactly one cycle, then deliver any completions
-  // that cycle produced.
+  // Advances one cycle, then delivers the completions of that cycle.
   void Step( );
 
-  // Jump the clock forward. Only legal while IsIdle(), because BookSim's channel
-  // and router pipelines are keyed on absolute time and would trip their
-  // "arrived exactly now" assertions if time skipped past a queued item.
+  // Jumps the clock forward. Only legal while IsIdle(): BookSim's pipelines
+  // are keyed on absolute time.
   void AdvanceTo( unsigned long long t );
 
-  // Queue a transfer. Returns immediately; the flow is packetized on demand as
-  // the source's injection queue drains. `pcie_class` is 0 (unset -- the full,
-  // undivided VC pool, as stock BookSim), 1 (Posted), 2
-  // (Non-Posted), or 3 (Completion); see _GenerateFlowPacket for how this maps
-  // onto Flit::FlitType and thus which VC-range/credit pool a flow's flits use.
+  // Queues a transfer; it is packetized on demand as the source's injection
+  // queue drains. pcie_class: 0 = unset (takes pcie_default_class),
+  // 1 = Posted, 2 = Non-Posted, 3 = Completion, 4 = Read transaction (dst
+  // pulls the bytes from src with Non-Posted requests, src answers with
+  // Completions).
   FlowId InjectFlow( int src, int dst, unsigned long long bytes, int cls,
                      int pcie_class, void * user );
 
-  // True when nothing is queued, nothing is in flight, and no credits are
-  // outstanding -- i.e. every BookSim pipeline is empty. O(1).
+  // True when nothing is queued or in flight and no credit is outstanding.
   bool IsIdle( ) const;
 
   unsigned long long FlowsOutstanding( ) const { return _flows_outstanding; }
@@ -101,13 +85,9 @@ public:
     _on_recv = cb; _on_recv_ctx = ctx;
   }
 
-  // Stream the per-flow CSV: the header now, then one row per flow as it
-  // completes, in completion order:
-  //   flow,src,dst,bytes,packets,t_inject,t_sent,t_done,mean_hops,trace_id
-  //   (+ paths_used under routing_function = pinned)
-  // Call before injecting flows. A completed flow's record is freed as soon
-  // as its row is written, or at once with no stream set, so memory does not
-  // grow with the number of completed flows.
+  // Per-flow CSV: the header now, then one row per flow as it completes.
+  // Call before injecting flows. A completed flow's record is freed once its
+  // row is written.
   void SetFlowCsv( ostream * os );
 
   // Multipath settings and, under loopfree, the admission statistics.
@@ -115,13 +95,35 @@ public:
 
   // Per-TLP latency and switch-count statistics over every packet retired.
   void DumpPacketStats( ostream & os ) const;
+  // Per-link load over the run: the busiest links on `os`, and one row per
+  // link direction on `csv` when it is not NULL.
+  void DumpLinkStats( ostream & os, ostream * csv ) const;
+  // Cumulative flits carried by every link direction, in a fixed order.
+  struct LinkCount {
+    string kind;           // node_to_switch, switch_to_node, pcie, ntb
+    int src;               // node id for node_to_switch, else router id
+    int dst;               // node id for switch_to_node, else router id
+    int cpf;               // cycles per flit
+    unsigned long long flits;
+  };
+  void LinkCounts( vector<LinkCount> & out ) const;
+  // The sum of LinkCounts' flits, without building the rows.
+  unsigned long long TotalLinkFlits( ) const;
 
-  // pcie_credits = 1: have all header and data credits come back, at every
+  // With pcie_credits = 1: are all header and data credits back at every
   // source and switch output? Meaningful once IsIdle().
   bool PcieCreditsIdle( ) const;
   bool PcieCreditsEnabled( ) const { return _pcie_credits; }
 
 protected:
+
+  // A read request that reached the source.
+  struct ReadGrant {
+    int                tag;
+    int                key;             // route key
+    unsigned long long bytes;
+    unsigned long long ready;           // first cycle the source may start on it
+  };
 
   struct FlowRecord {
     FlowId             id;
@@ -149,19 +151,34 @@ protected:
     unsigned long long paths_used;      // bitmask over path indices 0..63
     int                lf_unit;         // loop-free unit being generated, -1 if none
     long long          lf_wait_since;   // cycle admission was first refused, -1 if not waiting
+    int                sched_key;       // the route key a selector fixed for this flow, -1 if none yet
+    // multipath_adapt
+    bool               adapt_pending;   // at a decision instant: no unit starts before _AdaptDecide ran
+    bool               adapt_moved;     // moved at least once
+    unsigned long long adapt_hold_until;
+
+    // Read transaction: dst pulls. pcie_class is 3 (the data are Completions).
+    bool               read;
+    unsigned long long rd_unrequested;  // bytes no request was issued for yet
+    unsigned long long rd_reqs_total;
+    unsigned long long rd_reqs_issued;
+    unsigned long long rd_reqs_done;    // requests whose last completion arrived
+    long long          rd_req_unit;     // path-selection unit of the last request, -1 before the first
+    int                rd_req_key;      // route key of that unit
+    deque<ReadGrant>   rd_grants;       // requests that reached src and are not served yet, in arrival order
+    unsigned long long rd_cur_left;     // bytes still to packetize for the request being served
+    int                rd_cur_key;      // its route key
+    int                rd_cur_tag;      // its tag, carried by its completions
   };
 
-  // Never fire a user callback from inside _RetireFlit: it runs mid-cycle,
-  // before Network::Evaluate()/WriteOutputs() and before _time is incremented,
-  // and a callback that re-entered InjectFlow() would mutate _partial_packets
-  // while _Step() is iterating it.
+  // Never fires a user callback: it runs mid-cycle, and a callback that
+  // called InjectFlow() would change _partial_packets while _Step() iterates it.
   virtual void _RetireFlit( Flit * f, int dest );
 
-  // Trap: the convergence loop must never run. Run() is non-virtual so it
-  // cannot be overridden, but it reaches _SingleSim(), which can.
+  // Trap: the convergence loop must never run.
   virtual bool _SingleSim( );
 
-  // Belt and braces. _Inject() is already suppressed via _empty_network.
+  // Synthetic injection is off.
   virtual int _IssuePacket( int source, int cl ) { return 0; }
 
 private:
@@ -174,32 +191,29 @@ private:
   // false: loop-free admission refused every path; retry next cycle.
   bool _StartUnit( FlowRecord * fr );
   void _LfCheck( ) const;
-  void _GenerateFlowPacket( FlowRecord * fr, int size_flits, int payload );
+  // `request`: a read request of fr instead of one of its data TLPs. It goes
+  // from fr->dst to fr->src, backwards along route `req_key` of the flow,
+  // and carries `req_tag`.
+  void _GenerateFlowPacket( FlowRecord * fr, int size_flits, int payload,
+                            bool request = false, int req_key = -1, int req_tag = -1 );
   void _PopShadowQueues( );
   void _DrainCompletions( );
   FlowRecord * _Lookup( FlowId id );
 
-  // Validates, the first time a given pcie_class (1..3) is actually injected,
-  // that its VC range fits within num_vcs and that buffer_policy is
-  // "private" -- see the comment above _buffer_policy in the constructor for
-  // why this can't be an eager, construction-time check. Error()s (aborts)
-  // on failure; a no-op on every subsequent call for the same class.
+  // Checks, the first time a pcie_class (1..3) is injected, that its VC range
+  // fits within num_vcs and that buffer_policy supports it. Aborts on failure.
   void _CheckPcieClassVcRange( int pcie_class );
 
   // Flows waiting to be packetized, per (source, class), in issue order.
   vector<vector<deque<FlowRecord *> > > _pending_flows;
 
-  // source_interleave = tlp: a source takes one TLP from each of its pending
-  // flows in turn (as a GPU's concurrent NCCL channels do), starting at
-  // _rr_next[n][c]. flow: only the front flow, until it is fully packetized.
+  // source_interleave = tlp: a source takes one TLP from each pending flow in
+  // turn, starting at _rr_next[n][c]. flow: only the front flow.
   bool _interleave_tlp;
   vector<vector<size_t> > _rr_next;
 
-  // One entry per flit currently sitting in _partial_packets[src][cl], holding
-  // the flow that flit belongs to. _Step() pops at most one flit per (src,cl)
-  // per cycle from the front, so comparing sizes after the step tells us
-  // exactly how many left -- which is how "the last byte left the source" is
-  // detected without modifying the non-virtual _Step().
+  // One entry per flit in _partial_packets[src][cl]: the flow it belongs to.
+  // The size change over a step tells how many flits left the source.
   vector<vector<deque<FlowId> > > _shadow_queues;
 
   map<FlowId, FlowRecord *> _flows;
@@ -212,8 +226,7 @@ private:
   FlowId             _next_flow_id;
   unsigned long long _flows_outstanding;
 
-  // O(1) IsIdle(): maintained rather than recomputed, because a long collective
-  // is millions of cycles and a per-cycle scan over nodes dominates runtime.
+  // Kept as counters so that IsIdle() is O(1).
   unsigned long long _outstanding_flits;
   unsigned long long _queued_flits;
 
@@ -223,23 +236,67 @@ private:
   int _tlp_overhead;     // header + sequence + LCRC + framing
   int _flits_per_packet; // derived: ceil((mps + overhead) / flit_bytes)
 
-  // How many packets to keep queued per (src,cl). Bounds memory: a 1 GB flow is
-  // millions of packets and must not be materialized up front.
+  // Packets kept queued per (src,cl). Bounds memory for large flows.
   int _max_queued_packets;
 
-  // P/NP/Cpl lazy validation state -- see _CheckPcieClassVcRange.
+  // Read transactions (pcie_class 4). src may packetize only what dst has
+  // asked for. dst issues header-only Non-Posted requests of up to _mrrs
+  // bytes, one tag each. A request that reaches src joins rd_grants and is
+  // served _completer_delay cycles later as Completions of up to _mps bytes,
+  // which carry the tag. The tag is free again when the last one arrives.
+  // Under pinned routing a request travels the flow's data route backwards.
+  int _mrrs;                  // pcie_mrrs
+  int _read_tags;             // pcie_read_tags, 0 = no limit
+  int _read_pkts_per_req;     // completions of one full request
+  int _req_flits;             // flits of one request TLP
+  vector<deque<FlowRecord *> > _rd_pulling;       // [dst] flows with requests left to issue
+  vector<size_t>               _rd_next;          // [dst] round-robin position
+  struct ReadRequest {
+    FlowId             flow;
+    unsigned long long bytes;           // asked for
+    unsigned long long pkts_left;       // completions still to arrive
+    unsigned long long t_issue;
+  };
+  vector<map<int, ReadRequest> > _rd_open;        // [dst] open requests by tag
+  vector<vector<int> >         _rd_free_tags;     // [dst] tags not in use (pcie_read_tags > 0)
+  vector<int>                  _rd_tag_next;      // [dst] next tag to try (no limit)
+  unsigned long long           _completer_delay;  // pcie_completer_delay_ns, in cycles
+  vector<vector<int> >         _rd_req_queued;    // [dst][class] request flits in the injection queue
+  bool _rd_seen, _np_stream_seen;                 // a read flow / a one-way NP flow was injected
+  // PCIe types that carry flow data in this run (bit t = type t). These are
+  // the credit pools multipath_adapt watches.
+  unsigned _data_types;
+  bool _whole_tlp;            // whole_tlp = 1: every link sends whole TLPs
+  unsigned long long _rd_flows, _rd_requests, _rd_open_max, _rd_tag_waits;
+  unsigned long long _rd_req_lat_sum, _rd_req_lat_max;   // request latency, creation to arrival
+  unsigned long long _rd_rtt_sum, _rd_rtt_max;           // request issued to its last completion arrived
+  void _ServiceReadRequests( int n );
+  bool _ReadUnitStartsHere( const FlowRecord * fr ) const;
+  // A read flow whose source has nothing it may packetize yet.
+  bool _ReadWaits( const FlowRecord * fr ) const {
+    return fr->read && fr->rd_cur_left == 0 &&
+           (fr->rd_grants.empty() || fr->rd_grants.front().ready > (unsigned long long)_time);
+  }
+  // Marks a request's flits in _shadow_queues: they belong to no flow's
+  // flits_queued.
+  static const FlowId kRequestMark = 1ull << 63;
+
+  // State of _CheckPcieClassVcRange.
   string _buffer_policy;
   bool   _pcie_class_checked[4];
+  int    _dma_request_bytes;
   string _pools_vs_types;        // CheckPoolsMatchTypes for shared policies
   int    _pcie_default_class;    // class given to untagged flows, 0 = none
   bool   _pcie_credits;          // pcie_credits = 1: packets carry PCIe metadata
+  int    _watch_dest_node;       // watch_dest_node: trace every TLP to this node (-1 none)
+  int    _watch_src_node;        // watch_src_node: trace every TLP from this node (-1 none)
 
   // check_path_order: last packet id retired per (src, dst, path key).
   bool _check_path_order;
-  map<pair<pair<int, int>, int>, int> _last_pid_on_path;
+  map<pair<pair<int, int>, int>, long long> _last_pid_on_path;
 
-  // Deadlock watchdog -- see Step(). Counts consecutive cycles with flits
-  // outstanding and none delivered.
+  // Deadlock watchdog: consecutive cycles with flits outstanding and none
+  // delivered.
   int  _deadlock_abort_cycles;   // 0 == disabled
   int  _stall_cycles;
   bool _retired_this_cycle;
@@ -251,12 +308,100 @@ private:
   bool        _pinned;            // routing_function = pinned
   Granularity _granularity;
   int         _packets_per_request;
-  enum Select { kSelRoundRobin, kSelHash, kSelWeighted };
+  enum Select { kSelRoundRobin, kSelHash, kSelWeighted, kSelPlanned, kSelLoadAware, kSelPlannedShortest, kSelDynamicPair, kSelDynamicThreshold, kSelFirst, kSelEcmp };
+  int         _bg_from;           // multipath_background_from, -1 = off
+  // Planned work per router-to-router channel: bytes x cycles per flit of the
+  // flows routed over it (multipath_select = planned and planned_shortest).
+  vector<unsigned long long> _planned_load;
+  unsigned long long _planned_bytes;   // multipath_planned_bytes: 0 = real sizes
+  unsigned long long _PlanBytes( const FlowRecord * fr ) const {
+    return _planned_bytes ? _planned_bytes : fr->bytes;
+  }
+  int _PlannedPick( const FlowRecord * fr, int npaths ) const;
+
+  // multipath_select = planned_shortest: one route per (source, destination)
+  // pair, kept while the pair has a flow running. It is the shortest route
+  // unless a link on it would carry more planned work than the sender's own
+  // port. Planned work is reduced as packets are made, not when a flow ends.
+  vector<unsigned long long> _planned_src_load;   // per source port
+  vector<vector<int> >       _pair_route;    // key the pair is pinned to, -1 if none
+  vector<vector<int> >       _pair_active;   // running (non-background) flows of the pair
+  unsigned long long _ps_pairs_chosen, _ps_flows_reused, _ps_longer_route, _ps_all_bound;
+  // Bitmask of the route keys each pair was ever pinned to (keys >= 63 share
+  // the top bit).
+  vector<vector<unsigned long long> > _pair_keys_used;
+  void _MarkKeyUsed( int src, int dst, int key ) {
+    _pair_keys_used[src][dst] |= 1ull << (key < 63 ? key : 63);
+  }
+  // Pairs that used any route, and pairs that used more than one.
+  void _CountPairKeys( unsigned long long & used, unsigned long long & multi ) const;
+  int _PlannedShortestPick( const FlowRecord * fr, int npaths, bool & all_bound ) const;
+  bool _ps_min_bottleneck;        // planned_shortest_when_bound = min_bottleneck
+  // planned_shortest_when_bound = batch_*: flows issued in the same cycle
+  // are planned together in _PlanBatch.
+  bool _ps_batch;
+  bool _ps_batch_minmax;          // planned_shortest_when_bound = batch_minmax
+  bool _ps_batch_combined;        // planned_shortest_when_bound = batch_combined
+  bool _ps_batch_move_any;        // planned_shortest_batch_moves = any
+  bool _ps_batch_spare_first;     // planned_shortest_batch_order = spare_first
+  unsigned long long _ps_slack_bytes;   // planned_shortest_bound_slack_bytes
+  // The sender-port threshold of a pair: its port's planned work plus the slack.
+  unsigned long long _PsPort( int src ) const;
+  vector<FlowRecord *> _ps_unplanned;
+  unsigned long long _ps_batches, _ps_batch_pairs_max, _ps_batch_moves, _ps_guard_reverts;
+  // Diagnostics of the first relief pass of every batch (all pairs on their shortest routes).
+  unsigned long long _ps_d_links_used, _ps_d_links_bound, _ps_d_pairs_bound, _ps_d_alts, _ps_d_alts_blocked_bound, _ps_d_alts_blocked_fill;
+  void _PlanBatch( );
+  // planned_shortest_plan = balanced: every pair's route comes from one plan
+  // of a balanced All-to-All among the planned nodes, made before the first
+  // flow (_PlanBalanced) and kept for the whole run.
+  bool _ps_balanced;
+  int  _ps_balanced_nodes;        // planned_shortest_balanced_nodes
+  bool _ps_balanced_ascending;    // planned_shortest_balanced_order = ascending
+  vector<vector<int> > _balanced_route;   // key of the pair in the plan, -1 = not planned (route 0)
+  unsigned long long _ps_bal_nodes, _ps_bal_pairs, _ps_bal_longer, _ps_bal_flows, _ps_bal_flows_longer, _ps_bal_flows_unplanned;
+  void _PlanBalanced( );
+  // multipath_select = dynamic_pair: flows issued in the same cycle choose in
+  // issue order in _DynamicChoose, from live queue occupancy plus the choices
+  // made earlier in the pass.
+  vector<FlowRecord *> _dyn_unchosen;
+  unsigned long long _dyn_pairs_chosen, _dyn_flows_reused, _dyn_longer_route, _dyn_passes, _dyn_pass_pairs_max;
+  bool _dyn_bottleneck;           // dynamic_pair_cost = bottleneck
+  // multipath_select = dynamic_threshold: a flow takes route 0 unless its
+  // cost exceeds the threshold.
+  unsigned long long _dyn_threshold;    // dynamic_threshold_ns, in cycles of drain time
+  bool _dyn_thr_claimed;                // dynamic_threshold_count = queued_and_claimed
+  unsigned long long _dyn_thr_flows, _dyn_thr_over, _dyn_thr_longer, _dyn_thr_passes, _dyn_thr_cost0_max;
+  // multipath_select = first / ecmp, and multipath_adapt.
+  unsigned long long _ecmp_flows, _ecmp_not_route0;
+  bool _adapt, _adapt_chunk, _adapt_claim_port, _adapt_trace;
+  unsigned long long _adapt_window, _adapt_ppc, _adapt_hold;
+  double _adapt_hi, _adapt_lo;
+  vector<Router *>      _ach_router;      // per router-to-router channel id
+  vector<int>           _ach_port, _ach_cpf;
+  vector<FlitChannel *> _ach_chan;
+  vector<unsigned long long> _ach_blocked, _ach_flits_last;
+  vector<double>        _ach_occ, _ach_claim_cur, _ach_claim_prev;
+  unsigned long long    _adapt_win;       // index of the window being filled
+  unsigned long long    _adapt_windows;   // complete windows so far
+  vector<FlowRecord *>  _adapt_due;
+  unsigned long long _adapt_decisions, _adapt_over, _adapt_moves, _adapt_no_candidate, _adapt_refused,
+                     _adapt_held, _adapt_flows_moved, _adapt_to_route0, _adapt_blocked_samples;
+  double _adapt_occ_max;
+  void _AdaptSample( );
+  void _AdaptDecide( );
+  double _AdaptRouteOcc( const vector<int> & channels ) const;
+  bool _DynSelect( ) const { return _select == kSelDynamicPair || _select == kSelDynamicThreshold; }
+  void _DynamicChoose( );
+  bool _IsBackground( const FlowRecord * fr ) const {
+    return (_bg_from >= 0) && (fr->src >= _bg_from || fr->dst >= _bg_from);
+  }
+  void _PlanChannels( const FlowRecord * fr, unsigned long long bytes, bool add );
   Select      _select;            // multipath_select
   // [src node][dst node] round-robin counters.
   vector<vector<unsigned long long> > _next_path_key;
   // multipath_select = weighted: smooth weighted round robin state per
-  // (src node, dst node), one current weight per path.
+  // (src node, dst node).
   struct Swrr { vector<long long> w, cw; };   // weights, current weights
   map<pair<int, int>, Swrr> _swrr;
   vector<unsigned long long> _units_by_key;   // units started, by path key
@@ -264,10 +409,9 @@ private:
   int  _WeightedPick( int src, int dst, int npaths );
   void _WeightedCommit( int src, int dst, int npaths, int key );
 
-  // Loop-free path selection (pcinet_deadlock_avoidance = loopfree): admit a
-  // path only if it keeps the in-flight turn graph acyclic. A unit's pass-throughs are registered before its first
-  // packet is queued and released exactly once, when it is fully generated
-  // and its last outstanding tail has retired (LoopFreeUnits).
+  // Loop-free path selection (pcinet_deadlock_avoidance = loopfree): a path is
+  // admitted only if it keeps the in-flight turn graph acyclic. A unit's
+  // pass-throughs are released once, when its last tail has retired.
   bool _loopfree;
   int  _lf_check_interval;          // debug full check every N cycles, 0 = off
   bool _lf_oldest_first;            // loopfree_retry_order = oldest_first
@@ -279,12 +423,11 @@ private:
   unsigned long long _lf_max_wait;
   unsigned long long _lf_alt_path;      // units that took a non-first-choice path
 
-  // Per-TLP statistics, kept as histograms so memory does not grow with run
-  // length. Network latency runs from the head's injection to the tail's
-  // ejection; total latency from packet creation (queued at the source).
-  map<int, int> _head_itime;                        // pid -> head injection cycle
-  map<int, unsigned long long> _tlp_lat_net;        // cycles -> packets
-  map<int, unsigned long long> _tlp_lat_total;
+  // Per-TLP latency histograms. Network latency runs from the head's injection
+  // to the tail's ejection, total latency from packet creation.
+  map<long long, SimTime> _head_itime;                        // pid -> head injection cycle
+  map<SimTime, unsigned long long> _tlp_lat_net;        // cycles -> packets
+  map<SimTime, unsigned long long> _tlp_lat_total;
   unsigned long long _tlp_count;
   unsigned long long _tlp_switches;                 // sum of routers traversed
 

@@ -3,15 +3,11 @@
 message sizes, run each through booksim_flowtest, aggregate into a ranked
 results table.
 
-booksim::Engine is one-per-process (src/engine/booksim_engine.hpp), so each
-combination runs booksim_flowtest as a separate subprocess -- this is a
-requirement, not a convenience: running combinations in-process against
-libbooksim.a directly would violate the one-Engine-per-process constraint
-the moment two needed to coexist, and it also gives crash isolation for
-free (one bad topology/config can't take the whole sweep down).
+booksim::Engine is one per process (src/engine/booksim_engine.hpp), so each
+combination runs booksim_flowtest as a separate subprocess.
 
-Sweep spec: JSON, see the example under `if __name__ == "__main__"` or
-runfiles/generated/example_sweep.json once one has been run.
+Sweep spec: a JSON file with the keys "topologies", "collectives" and
+"mixes", and optionally "placement".
 
 Optional spec keys:
   "routing": list of variants, each {"name": ..., <config key>: <value>, ...};
@@ -104,10 +100,10 @@ def total_gpus(model):
     return model.total_gpus()
 
 
-def make_traces(model, txt_path, collective, candidates_per_topology, trace_dir):
-    """Returns a list of (order_label, trace_path) for the given collective
-    spec on the given topology, one per placement candidate (or a single
-    entry for placement-insensitive algos)."""
+def make_traces(model, txt_path, collective, candidates_per_topology, trace_dir, slug):
+    """Returns a list of (order_label, trace_path) for the collective on the
+    topology, one per placement candidate. The file name carries the topology
+    and the size, so the sizes of one collective do not overwrite each other."""
     algo = collective["algo"]
     n = total_gpus(model)
     size = collective["size"]
@@ -116,20 +112,23 @@ def make_traces(model, txt_path, collective, candidates_per_topology, trace_dir)
     out = []
     for i, cand in enumerate(candidates):
         order = cand["order"]
-        trace_path = os.path.join(trace_dir, "%s_%s_o%d.trace" % (collective["name"], algo, i))
+        trace_path = os.path.join(trace_dir, "%s__%s_%s_s%d_o%d.trace"
+                                  % (slug, collective["name"], algo, size, i))
         os.makedirs(trace_dir, exist_ok=True)
         _gen_collective_to_file(algo, n, size, order, trace_path,
-                                collective.get("a2a_order", "shift"))
+                                collective.get("a2a_order", "shift"),
+                                collective.get("a2a_sched", "concurrent"))
         out.append((("order%d" % i, cand.get("proxy_cost")), trace_path))
     return out
 
 
-def _gen_collective_to_file(algo, n, size, order, out_path, a2a_order="shift"):
+def _gen_collective_to_file(algo, n, size, order, out_path, a2a_order="shift",
+                            a2a_sched="concurrent"):
     import gen_collective
     order_list = [int(x) for x in order.split(",")]
     t = gen_collective.Trace(perm=order_list)
     args = argparse.Namespace(nodes=n, size=size, group=4, order_list=order_list,
-                              a2a_order=a2a_order)
+                              a2a_order=a2a_order, a2a_sched=a2a_sched)
     gen_collective.ALGORITHMS[algo](t, args)
     with open(out_path, "w") as f:
         header = "%s, %d ranks, %d B per rank, %d flows, order %s" % (algo, n, size, t.next_id, order)
@@ -204,11 +203,8 @@ def run_sweep(spec, out_dir):
     for slug, combo, model, txt_path, cfg_path in enumerate_topologies(spec):
         n_topo = total_gpus(model)
 
-        # For each size variant of each collective, build its candidate traces.
-        # A collective may pin an explicit "nodes" rank count (useful when a
-        # spec sweeps topologies of different total GPU counts); if it does
-        # and this topology doesn't match, skip and log rather than silently
-        # generating a trace for the wrong rank count.
+        # Build the candidate traces of every size of every collective. A collective that
+        # pins a "nodes" rank count is skipped on a topology with another GPU count.
         collective_traces = {}   # (name, size) -> list of (order_label, path)
         for cspec in spec["collectives"]:
             required_n = cspec.get("nodes")
@@ -224,7 +220,7 @@ def run_sweep(spec, out_dir):
                 continue
             for size in (cspec["size"] if isinstance(cspec["size"], list) else [cspec["size"]]):
                 c = dict(cspec, size=size)
-                traces = make_traces(model, txt_path, c, k, trace_dir)
+                traces = make_traces(model, txt_path, c, k, trace_dir, slug)
                 collective_traces[(c["name"], size)] = traces
 
         for mix in spec["mixes"]:
@@ -251,7 +247,8 @@ def run_sweep(spec, out_dir):
                     continue
 
                 mix_name = "+".join(mix)
-                mix_slug = "%s__%s" % (slug, mix_name)
+                # one result file per size combination, not one per mix
+                mix_slug = "%s__%s" % (slug, "+".join("%s-s%d" % ns for ns in mix_key))
 
                 if len(constituent_traces) == 1:
                     trace_path = constituent_traces[0][1]
@@ -304,17 +301,19 @@ def run_sweep(spec, out_dir):
                     rows.append(row)
 
     # vs_sum for multi-collective mixes: combined makespan / sum of each
-    # constituent's own isolated (singleton-mix) makespan, per the same
-    # topology. Isolated rows are the ones whose collective_or_mix has no "+".
+    # constituent's isolated (singleton-mix, no "+") makespan on the same
+    # topology, routing variant and message size.
     isolated_makespan = {}
     for r in rows:
         if "+" not in r["collective_or_mix"] and r["status"] == "OK":
+            name = r["collective_or_mix"]
             isolated_makespan[(r["topology_slug"], r["routing_variant"],
-                               r["collective_or_mix"])] = r["makespan"]
+                               name, r["message_sizes"][name])] = r["makespan"]
     for r in rows:
         if "+" in r["collective_or_mix"] and r["status"] == "OK":
             names = r["collective_or_mix"].split("+")
-            iso = [isolated_makespan.get((r["topology_slug"], r["routing_variant"], n))
+            iso = [isolated_makespan.get((r["topology_slug"], r["routing_variant"], n,
+                                          r["message_sizes"][n]))
                    for n in names]
             if all(v is not None for v in iso) and sum(iso) > 0:
                 r["vs_sum"] = r["makespan"] / sum(iso)

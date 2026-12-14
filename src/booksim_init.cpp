@@ -57,9 +57,8 @@ void BooksimGlobalInit( const Configuration & config )
 
 void BooksimGlobalCleanup( )
 {
-  /* ~TrafficManager already deletes gWatchOut when it is a real file stream,
-   * but does not null it. Leaving a dangling pointer here is fatal for any
-   * second Engine in the same process, so clear it unconditionally.
+  /* ~TrafficManager deletes gWatchOut but does not null it. A second Engine
+   * in the same process would use the dangling pointer.
    */
   gWatchOut = NULL;
 }

@@ -108,84 +108,209 @@ BookSimConfig::BookSimConfig( )
   _int_map["buf_size"]        = -1; //shared buffer size
   AddStrField("buffer_policy", "private"); //buffer sharing policy
 
-  // Unit system for topologies that express link bandwidth physically (see
-  // PCINet). One flit carries flit_bytes bytes and one cycle is ns_per_cycle
-  // nanoseconds; together they turn a PCIe generation and lane width into an
-  // integer cycles-per-flit. Defaults make Gen5 x16 exactly 1 flit/cycle.
-  // ns_per_cycle is metadata for result reporting: BookSim itself counts cycles.
+  // Unit system for topologies that give link bandwidth physically (PCINet).
+  // One flit carries flit_bytes bytes and one cycle is ns_per_cycle ns.
+  // Defaults make Gen5 x16 exactly 1 flit per cycle.
   _int_map["flit_bytes"] = 64;
-  // PCIe Max Payload Size, and the per-TLP overhead charged alongside it
-  // (header + sequence number + LCRC + STP/END framing). Charging overhead as
-  // real flits rather than as a flat rate derate is what makes small transfers
-  // correctly more expensive per byte than large ones.
+  // PCIe Max Payload Size in bytes, and the per-TLP overhead in bytes (header,
+  // sequence number, LCRC, framing). The overhead is charged as real flits.
   _int_map["pcie_mps"] = 256;
   _int_map["pcie_tlp_overhead_bytes"] = 24;
-  // Depth of the per-source injection queue, in packets. Bounds memory so a
-  // multi-gigabyte flow is packetized on demand instead of all at once.
+  // Read flows: bytes one Memory Read request asks for (PCIe
+  // Max_Read_Request_Size). The source answers with Completion TLPs.
+  _int_map["pcie_mrrs"] = 4096;
+  // Read requests a requester keeps open at a time over all its flows (PCIe
+  // tags). 0 = no limit.
+  _int_map["pcie_read_tags"] = 32;
+  // Time from a read request's arrival until the source can queue the first
+  // completion, in ns. 0 = the next cycle. TODO calibrate.
+  _int_map["pcie_completer_delay_ns"] = 0;
+  // Depth of the per-source injection queue, in packets. A large flow is
+  // packetized on demand.
   _int_map["max_queued_packets"] = 8;
-  // Order in which a source puts its active flows' TLPs on its link. tlp: one
-  // TLP from each active flow in turn, as a GPU's concurrent NCCL channels do.
-  // flow: one flow at a time, in issue order.
+  // Order in which a source sends its active flows' TLPs. tlp: one TLP from
+  // each active flow in turn. flow: one flow at a time, in issue order.
   AddStrField("source_interleave", "tlp");
+  // Length of one cycle in ns.
   _float_map["ns_per_cycle"] = 1.0;
-  // Routing-deadlock avoidance for PCINet topologies with cycles (rings,
-  // meshes, redundant NTB bridges). auto: split the VCs into distance classes
-  // only when the routing function's channel dependency graph is cyclic;
-  // vc_classes: always split; none: never (stock BookSim, which can
-  // deadlock on such topologies). See PCINet::setupDeadlockAvoidance.
+  // Routing-deadlock avoidance for PCINet topologies with cycles. auto: split
+  // the VCs into distance classes only when the channel dependency graph is
+  // cyclic. vc_classes: always split. none: never.
   AddStrField("pcinet_deadlock_avoidance", "auto");
   // Flow mode aborts once no flit has been delivered for this many cycles
-  // while flits are outstanding, instead of spinning forever on a deadlocked
-  // network. 0 disables the check.
+  // while flits are outstanding. 0 disables the check.
   _int_map["deadlock_abort_cycles"] = 1000000;
   // Sender-pinned multipath (routing_function = pinned): the source picks the
-  // route, and every TLP of a unit follows it. PCINet enumerates up to max_paths_per_pair shortest paths per
-  // router pair. The flow traffic manager picks one per unit: a DMA request
-  // of dma_request_bytes (request), a whole flow (flow), or a TLP (packet;
-  // idealized, reorders posted writes). round_robin rotates per (source,
-  // destination); hash picks from the flow id and unit index; weighted is a
-  // smooth weighted round robin, each path weighted by its slowest
-  // router-to-router link.
+  // route and every TLP of a unit follows it. Maximum number of shortest
+  // paths enumerated per router pair.
   _int_map["max_paths_per_pair"] = 64;
+  // The unit that gets one path. request: a DMA request of dma_request_bytes.
+  // flow: a whole flow. packet: a TLP (idealized, reorders posted writes).
   AddStrField("multipath_granularity", "request");
+  // Size of one DMA request in bytes.
   _int_map["dma_request_bytes"] = 4096;
+  // How a path is picked. All values need routing_function = pinned.
+  //   round_robin: rotates per (source, destination).
+  //   hash: from the flow id and unit index.
+  //   weighted: weighted round robin, by each path's slowest link.
+  //   planned: per flow, the path whose busiest link carries the least
+  //     planned work of the running flows.
+  //   load_aware: per unit, the path with the fewest flits queued downstream
+  //     at that instant (an oracle).
+  //   planned_shortest: one route per pair, kept while the pair has a flow
+  //     running. The shortest route unless a link on it would carry more
+  //     planned work than the sender's port (bound); then see
+  //     planned_shortest_when_bound. Needs multipath_planned_bytes = 0.
+  //   dynamic_pair: a pair's first flow picks the route with the least drain
+  //     time of what is queued downstream (an oracle). Kept while the pair
+  //     has a flow running.
+  //   dynamic_threshold: per flow, route 0 unless its cost exceeds
+  //     dynamic_threshold_ns, then the route with the least cost.
+  //   first: every flow on route 0 (the shortest).
+  //   ecmp: every flow hashed onto one of the routes as short as route 0.
   AddStrField("multipath_select", "round_robin");
-  // Which paths a pair in two different domains (sockets) gets. shortest:
-  // the shortest paths, as for any pair. per_bridge (needs routing_function
-  // = pinned): the shortest route through each bridge between the domains --
-  // UPI between root complexes or an NTB between switches -- crossing exactly
-  // once; a pair inside one domain keeps to that domain. Domains come from
-  // the topology file's `router <id> domain <d>` lines.
+
+  // multipath_select = planned only. 0: the planner weighs every flow by its
+  // real size. > 0: the planner assumes every flow carries this many bytes.
+  _int_map["multipath_planned_bytes"] = 0;
+  // >= 0: flows with a source or destination node id at or above this are
+  // background traffic. They take path 0 and the planner does not count them.
+  _int_map["multipath_background_from"] = -1;
+
+  // planned_shortest: what a pair does when its shortest route is bound.
+  //   first_unbound: the shortest alternative with no bound link. If there
+  //     is none, the pair stays on its shortest route.
+  //   min_bottleneck: the route whose busiest link carries the least planned
+  //     work once the pair is added, ties to the shorter route.
+  //   batch_relieve: the flows issued in one cycle are planned together.
+  //     A pair on a bound link moves only onto spare capacity. The plan is
+  //     kept only if it lowers the busiest link.
+  //   batch_minmax: as batch_relieve, but a pair on the busiest link may move
+  //     if no link ends above the busiest link's load after the move.
+  //   batch_combined: both tests, for every bound link in decreasing order
+  //     of load.
+  AddStrField("planned_shortest_when_bound", "first_unbound");
+  // batch_combined only. once: a pair moves at most once, off its shortest
+  // route. any: a pair may move again from any route.
+  AddStrField("planned_shortest_batch_moves", "once");
+  // batch_combined only. load_first: the move that relieves the most loaded
+  // link goes first. spare_first: moves onto spare capacity go first.
+  AddStrField("planned_shortest_batch_order", "load_first");
+  // planned_shortest: a link counts as bound only when its planned work
+  // exceeds the sender's port by more than this many bytes. 0 = any excess.
+  _int_map["planned_shortest_bound_slack_bytes"] = 0;
+  // planned_shortest with a batch rule: what the planner knows. actual: the
+  // real size of every flow, batch by batch. balanced: routes are planned once
+  // for a balanced All-to-All on an idle fabric and kept for the whole run.
+  AddStrField("planned_shortest_plan", "actual");
+  // planned_shortest_plan = balanced: the planned nodes are 0 .. this - 1,
+  // less the inert and the background nodes. -1 = every node.
+  _int_map["planned_shortest_balanced_nodes"] = -1;
+  // planned_shortest_plan = balanced: the pair order of the balanced
+  // All-to-All, which is the tie-break of the batch rule. shift: by shift
+  // 1 .. n-1. ascending: by source, then destination.
+  AddStrField("planned_shortest_balanced_order", "shift");
+
+  // dynamic_pair and dynamic_threshold: the cost of a route. sum: the hops'
+  // drain times added. bottleneck: the route's worst hop only.
+  AddStrField("dynamic_pair_cost", "sum");
+  // dynamic_threshold: the cost above which a flow leaves route 0, in ns of
+  // drain time.
+  _int_map["dynamic_threshold_ns"] = 0;
+  // dynamic_threshold: what counts toward the cost. queued: what is queued
+  // downstream of the hops. queued_and_claimed: also the flits of the flows
+  // that chose a hop earlier in the same cycle.
+  AddStrField("dynamic_threshold_count", "queued");
+
+  // Route changes at run time from link occupancy. off: none. flow: a flow
+  // decides once, when it is issued. chunk: also every adapt_chunk_bytes.
+  // Needs multipath_select = planned_shortest (balanced plan), first or ecmp.
+  AddStrField("multipath_adapt", "off");
+  // Window over which link occupancy is measured, in ns. Occupancy is the
+  // share of the window in which the link carried a flit or its receiver was
+  // at its credit limit.
+  _int_map["adapt_window_ns"] = 20000;
+  // multipath_adapt = chunk: bytes between two decisions of a flow, a
+  // multiple of dma_request_bytes.
+  _int_map["adapt_chunk_bytes"] = 262144;
+  // A flow moves only if its route's occupancy is >= adapt_occ_high and a
+  // candidate's is <= adapt_occ_low.
+  _float_map["adapt_occ_high"] = 0.9;
+  _float_map["adapt_occ_low"] = 0.5;
+  // Windows a flow stays on its route after it moved.
+  _int_map["adapt_hold_windows"] = 2;
+  // Rate a mover claims on its new route. share: the sender port's rate
+  // divided by the flows the sender is running. port: the whole port rate.
+  AddStrField("adapt_claim", "share");
+  _int_map["adapt_trace"] = 0;       // 1: print every route change
+
+  // >= 0 (needs routing_function = pinned and pcinet_route_filter =
+  // cross_once): the pinned path set holds every simple route at most this
+  // many hops longer than the shortest. -1: the shortest paths only.
+  _int_map["pcinet_path_stretch"] = -1;
+  // {n, ...}: nodes that exist in the topology but never send or receive. A
+  // router whose only nodes are inert is not a path endpoint. Empty: none.
+  AddStrField("pcinet_inert_nodes", "");
+  // routing_function = pinned: which route of a pair is key 0. enumeration:
+  // the first in enumeration order (fewest hops, then neighbor order).
+  // min_route: the route routing_function = min takes for the pair.
+  AddStrField("pcinet_pinned_first", "enumeration");
+  // Paths of a pair in two different domains (sockets). shortest: the
+  // shortest paths. per_bridge (needs routing_function = pinned): the
+  // shortest route through each bridge between the domains, crossing once.
   AddStrField("pcinet_cross_domain_paths", "shortest");
   // Which of several equal-length next hops routing_function = min takes.
-  // port: the lowest port (lowest neighbor router id). cross_first: toward a
-  // node in another domain, a next hop already in that domain first, then
-  // port order -- each switch crosses sockets at the earliest hop.
+  // port: the lowest port. cross_first: cross to the destination's domain at
+  // the earliest hop. cross_last: at the latest hop.
   AddStrField("pcinet_min_tiebreak", "port");
+  // Restricts routes so they form no cyclic buffer dependency. Fabrics with
+  // NTB loops then run deadlock-free without VC classes. Applies to
+  // routing_function = min and to the pinned path set. none: off.
+  //   updown: a route climbs toward the root router, then only descends.
+  //   cross_once: a route climbs inside its socket's tree, may move sideways
+  //     over same-socket NTBs, descends, crosses the socket boundary at most
+  //     once and then only descends.
+  AddStrField("pcinet_route_filter", "none");
+  // updown: the root router.
+  _int_map["pcinet_updown_root"] = 0;
+  // {r0,r1,...}: the root router of each domain. Required with cross_once.
+  AddStrField("pcinet_domain_roots", "");
   // pcinet_deadlock_avoidance = loopfree only: every this many cycles, check
-  // that the registered pass-through graph is still acyclic (debug; 0 = off).
+  // that the turn graph is still acyclic (debug). 0 = off.
   _int_map["loopfree_check_interval"] = 0;
   // Order in which sources retry a refused admission each cycle. rotate:
-  // every source in turn, starting point rotating per cycle.
-  // oldest_first: units already waiting retry first, longest wait first, so a
-  // source that just released a pass-through cannot immediately re-take it.
+  // every source in turn, the starting point rotating per cycle.
+  // oldest_first: the units that waited longest retry first.
   AddStrField("loopfree_retry_order", "rotate");
 
-  // PCIe VC0 switch model: posted (P), non-posted (NP) and completion (Cpl)
-  // TLPs on the one virtual channel real PCIe fabrics use, each type with its
-  // own internal queues and header/data credits.
-  // Transaction type of flows injected without one (SimAI's are untagged):
-  // none: any VC, no type (stock BookSim); P / NP / Cpl assigns that type's VC
-  // range and credit pools.
+  // PCIe VC0 switch model: Posted (P), Non-Posted (NP) and Completion (Cpl)
+  // TLPs on one virtual channel, each type with its own queues and credits.
+  // Transaction type of flows injected without one. none: any VC, no type.
+  // P / NP / Cpl: a one-way stream of TLPs of that type. Read: a read
+  // transaction (requests in NP, data in Cpl).
   AddStrField("pcie_default_class", "none");
   // NOQ: VCs reserved per egress of the next switch. 0 divides each type's
-  // range evenly over the next switch's ports (stock BookSim); 1 gives exactly
-  // one internal queue per (type, egress), leaving spare VCs unused.
+  // range evenly over the next switch's ports. 1 gives one internal queue
+  // per (type, egress).
   _int_map["noq_vcs_per_output"] = 0;
-  // Fixed switch delay added to every data channel into a switch (from a GPU
-  // or another switch), but not to its credit channel, so it sits in the
-  // upstream credit loop once. Cycles.
+  // Fixed delay added to every data channel into a switch, but not to its
+  // credit channel. Cycles.
   _int_map["pcinet_switch_latency"] = 0;
+  // Traversal delay of a root complex (the routers of pcinet_domain_roots),
+  // in place of pcinet_switch_latency. -1: pcinet_switch_latency.
+  _int_map["pcinet_root_latency"] = -1;
+  // How routes are ranked. delay: a hop weighs its link's delay plus
+  // pcinet_route_hop_cost. The other two replace the link's delay by a fixed
+  // number per kind of link, so the ranking does not depend on the delays.
+  //   ntb_first:  switch 2, NTB 21, inter-socket 30, root port 155
+  //   root_first: switch 2, root port 2, NTB 20, inter-socket 30
+  // Root port: a transparent link with one end at a root complex.
+  // Inter-socket: between two root complexes. Switch: any other transparent link.
+  AddStrField("pcinet_route_rank", "delay");
+  // Weight of one router-to-router hop when routes are chosen, added to the
+  // link latency. -1: pcinet_switch_latency. A large value makes routes
+  // follow hop count.
+  _int_map["pcinet_route_hop_cost"] = -1;
   // Whole-TLP admission against PCIe header and data credits, per link
   // direction and type (see pcie_credits.hpp). 0 = infinite for each value.
   // Data in bytes (multiple of 16). All TODO calibrate.
@@ -197,17 +322,13 @@ BookSimConfig::BookSimConfig( )
   _int_map["pcie_cplh"]       = 0;
   _int_map["pcie_cpld_bytes"] = 0;
   // Debug: abort if TLPs of one (source, destination, path) retire out of
-  // order. Meaningful only where the model promises per-path order (one VC
-  // per (type, egress) under NOQ).
+  // order. Meaningful only with one VC per (type, egress) under NOQ.
   _int_map["check_path_order"] = 0;
-  // Every link sends each TLP whole, as PCIe does: a packet keeps its switch
-  // connection from head to tail, cut-through when the input link is at least
-  // as fast as the output, store-and-forward otherwise. Needs pcie_credits = 1.
-  // Stock BookSim (0) lets switches alternate flits of different packets on a
-  // link; stock hold_switch_for_packet does not prevent that either.
+  // 1: every link sends each TLP whole, as PCIe does. Cut-through when the
+  // input link is at least as fast as the output, store-and-forward
+  // otherwise. Needs pcie_credits = 1.
   _int_map["whole_tlp"] = 0;
-  // Debug: abort if any link carries flits of two packets alternately, i.e.
-  // a TLP split on the wire.
+  // Debug: abort if a link carries flits of two packets alternately.
   _int_map["check_whole_tlp"] = 0;
 
   _int_map["private_bufs"] = -1;
@@ -383,6 +504,11 @@ BookSimConfig::BookSimConfig( )
   AddStrField("watch_flits", "");
   AddStrField("watch_packets", "");
   AddStrField("watch_transactions", "");
+  // Watch every flit of every packet whose destination is this node (-1 =
+  // none). Needs watch_out.
+  _int_map["watch_dest_node"] = -1;
+  // Likewise every packet injected by this node (-1 = none).
+  _int_map["watch_src_node"] = -1;
 
   AddStrField("watch_out", "");
 

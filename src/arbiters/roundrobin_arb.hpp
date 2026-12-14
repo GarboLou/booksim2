@@ -34,6 +34,7 @@
 #ifndef _ROUNDROBIN_HPP_
 #define _ROUNDROBIN_HPP_
 
+#include "globals.hpp"
 #include "arbiter.hpp"
 
 class RoundRobinArbiter : public Arbiter {
@@ -54,13 +55,13 @@ public:
 
   // Arbitrate amongst requests. Returns winning input and 
   // updates pointers to metadata when valid pointers are passed
-  virtual int Arbitrate( int* id = 0, int* pri = 0) ;
+  virtual int Arbitrate( int* id = 0, Priority* pri = 0) ;
 
-  virtual void AddRequest( int input, int id, int pri ) ;
+  virtual void AddRequest( int input, int id, Priority pri ) ;
 
   virtual void Clear();
 
-  static inline bool Supersedes(int input1, int pri1, int input2, int pri2, int offset, int size)
+  static inline bool Supersedes(int input1, Priority pri1, int input2, Priority pri2, int offset, int size)
   {
     // in a round-robin scheme with the given number of positions and current 
     // offset, should a request at input1 with priority pri1 supersede a 

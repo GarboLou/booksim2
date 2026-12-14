@@ -102,6 +102,18 @@ void Router::AddOutputChannel( FlitChannel *channel, CreditChannel *backchannel 
   channel->SetSource( this, _output_channels.size() - 1 ) ;
 }
 
+void Router::SetOutputPcieCredits( int, const Configuration & )
+{
+  Error( "per-link PCIe credits (topology attributes ph, pd_bytes, ...) need "
+         "router = iq" );
+}
+
+void Router::SetInputStorage( int, const Configuration & )
+{
+  Error( "per-link PCIe credits (topology attributes ph, pd_bytes, ...) need "
+         "router = iq" );
+}
+
 void Router::Evaluate( )
 {
   _partial_internal_cycles += _internal_speedup;

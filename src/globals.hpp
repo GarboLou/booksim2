@@ -33,7 +33,20 @@
 
 /*all declared in main.cpp*/
 
-int GetSimTime();
+// Simulation time in cycles. 64-bit: an int wraps after 2^31 cycles (2.1 s at
+// 1 ns per cycle). Every stored time is a SimTime.
+typedef long long SimTime;
+SimTime GetSimTime();
+
+// Converts a duration in ns to cycles of ns_per_cycle ns, rounded to the
+// nearest cycle. Every option and trace field given in ns uses this rule.
+inline unsigned long long NsToCycles(double ns, double ns_per_cycle) {
+  return (unsigned long long)(ns / ns_per_cycle + 0.5);
+}
+
+// Flit and request priority. Age priority is "max - timestamp", so it has to
+// be as wide as the clock.
+typedef long long Priority;
 
 class Stats;
 Stats * GetStats(const std::string & name);

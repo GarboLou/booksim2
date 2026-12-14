@@ -51,8 +51,7 @@ TrafficManager * TrafficManager::New(Configuration const & config,
     } else if(sim_type == "batch") {
         result = new BatchTrafficManager(config, net);
     } else if(sim_type == "flow") {
-        // Externally driven: the caller owns the clock and supplies the
-        // workload. Never runs the convergence loop.
+        // Externally driven: the caller owns the clock and the workload.
         result = new FlowTrafficManager(config, net);
     } else {
         cerr << "Unknown simulation type: " << sim_type << endl;
@@ -690,7 +689,7 @@ void TrafficManager::_RetireFlit( Flit *f, int dest )
         if(f->head) {
             head = f;
         } else {
-            map<int, Flit *>::iterator iter = _retired_packets[f->cl].find(f->pid);
+            map<long long, Flit *>::iterator iter = _retired_packets[f->cl].find(f->pid);
             assert(iter != _retired_packets[f->cl].end());
             head = iter->second;
             _retired_packets[f->cl].erase(iter);
@@ -790,13 +789,13 @@ int TrafficManager::_IssuePacket( int source, int cl )
 }
 
 void TrafficManager::_GeneratePacket( int source, int stype, 
-                                      int cl, int time )
+                                      int cl, SimTime time )
 {
     assert(stype!=0);
 
     Flit::FlitType packet_type = Flit::ANY_TYPE;
     int size = _GetNextPacketSize(cl); //input size 
-    int pid = _cur_pid++;
+    long long pid = _cur_pid++;
     assert(_cur_pid);
     int packet_destination = _traffic_pattern[cl]->dest(source);
     bool record = false;
@@ -895,11 +894,11 @@ void TrafficManager::_GeneratePacket( int source, int stype,
             assert(f->pri >= 0);
             break;
         case age_based:
-            f->pri = numeric_limits<int>::max() - time;
+            f->pri = numeric_limits<Priority>::max() - time;
             assert(f->pri >= 0);
             break;
         case sequence_based:
-            f->pri = numeric_limits<int>::max() - _packet_seq_no[source];
+            f->pri = numeric_limits<Priority>::max() - _packet_seq_no[source];
             assert(f->pri >= 0);
             break;
         default:
@@ -1019,11 +1018,9 @@ void TrafficManager::_Step( )
 
         for(int n = 0; n < _nodes; ++n) {
 
-            // Injection bypasses the routers (Network::WriteFlit sends straight
-            // into _inject[n]), so a rate-limited endpoint link needs its own
-            // gate. Skip the whole body rather than abandoning later: the VC
-            // selection below commits cf->vc before dest_buf->TakeBuffer(), and
-            // bailing out after that leaves a half-claimed VC.
+            // Injection bypasses the routers, so a rate-limited endpoint link
+            // needs its own gate. Skip the whole body: the VC selection below
+            // commits cf->vc, and leaving after that half-claims a VC.
             if(!_net[subnet]->GetInject(n)->IsReady()) {
                 continue;
             }
@@ -1047,10 +1044,8 @@ void TrafficManager::_Step( )
                     // again in the for loop
                     --class_limit;
                 }
-                // whole_tlp: no other class may start or continue a packet on
-                // this link before the open TLP's tail, not even one of higher
-                // priority. The head was admitted with room for the whole TLP
-                // and nothing else uses the link, so the TLP cannot stall here.
+                // whole_tlp: no other class may send on this link before the
+                // open TLP's tail, not even one of higher priority.
                 if(mid_tlp && _whole_tlp) {
                     class_limit = 0;
                 }
@@ -1225,7 +1220,7 @@ void TrafficManager::_Step( )
                 dest_buf->SendingFlit(f);
 	
                 if(_pri_type == network_age_based) {
-                    f->pri = numeric_limits<int>::max() - _time;
+                    f->pri = numeric_limits<Priority>::max() - _time;   // network age: older flits rank higher, 64-bit
                     assert(f->pri >= 0);
                 }
 	
@@ -1412,7 +1407,7 @@ void TrafficManager::_DisplayRemaining( ostream & os ) const
 {
     for(int c = 0; c < _classes; ++c) {
 
-        map<int, Flit *>::const_iterator iter;
+        map<long long, Flit *>::const_iterator iter;
         int i;
 
         os << "Class " << c << ":" << endl;
@@ -1495,7 +1490,7 @@ bool TrafficManager::_SingleSim( )
             double latency = (double)_plat_stats[c]->Sum();
             double count = (double)_plat_stats[c]->NumSamples();
       
-            map<int, Flit *>::const_iterator iter;
+            map<long long, Flit *>::const_iterator iter;
             for(iter = _total_in_flight_flits[c].begin(); 
                 iter != _total_in_flight_flits[c].end(); 
                 iter++) {
@@ -1600,7 +1595,7 @@ bool TrafficManager::_SingleSim( )
                         double acc_latency = _plat_stats[c]->Sum();
                         double acc_count = (double)_plat_stats[c]->NumSamples();
 	    
-                        map<int, Flit *>::const_iterator iter;
+                        map<long long, Flit *>::const_iterator iter;
                         for(iter = _total_in_flight_flits[c].begin(); 
                             iter != _total_in_flight_flits[c].end(); 
                             iter++) {
@@ -2263,9 +2258,9 @@ void TrafficManager::_LoadWatchList(const string & filename){
             getline(watch_list, line);
             if(line != "") {
                 if(line[0] == 'p') {
-                    _packets_to_watch.insert(atoi(line.c_str()+1));
+                    _packets_to_watch.insert(atoll(line.c_str()+1));
                 } else {
-                    _flits_to_watch.insert(atoi(line.c_str()));
+                    _flits_to_watch.insert(atoll(line.c_str()));
                 }
             }
         }

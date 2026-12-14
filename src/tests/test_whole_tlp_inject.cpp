@@ -1,9 +1,7 @@
-// whole_tlp at the source: once a GPU starts a TLP on its link, the link
-// carries only that TLP until its tail, even when another BookSim traffic
-// class has a packet waiting, of equal or higher priority. A traffic class is a separate source queue (classes = 2), not a
-// PCIe type. Each case runs in a child with check_whole_tlp = 1, which ends
-// the process on any split TLP. On runfiles/simai_flat.cfg a full TLP
-// (256 B + 24 B overhead) is 5 flits, 5 cycles on a GPU link.
+// whole_tlp at the source: once a GPU starts a TLP, its link carries only that
+// TLP until its tail, even when another traffic class (a separate source
+// queue, not a PCIe type) has a packet waiting. Each case runs in a child with
+// check_whole_tlp = 1, which ends the process on any split TLP.
 
 #include <sys/wait.h>
 #include <unistd.h>
@@ -41,8 +39,8 @@ void Set(Overrides & ov, const char * k, const char * v) {
   ov.push_back(std::make_pair(std::string(k), std::string(v)));
 }
 
-// The VC0 switch model as utils/vc0_config.py writes it for the flat
-// topology (switch radix 9), with two traffic classes and the check on.
+// The VC0 switch model for the flat topology (switch radix 9), with two
+// traffic classes and the check on.
 Overrides Vc0(bool whole_tlp) {
   Overrides ov;
   Set(ov, "speculative", "1");
@@ -104,21 +102,11 @@ void Child(const Overrides & ov, const std::vector<Flow> & flows) {
 
 Outcome Run(const Overrides & ov, const std::vector<Flow> & flows) {
   Outcome o;
-  int fds[2];
-  if(pipe(fds) != 0) return o;
-  pid_t pid = fork();
-  if(pid == 0) {
-    dup2(fds[1], 1);
-    close(fds[0]);
-    Child(ov, flows);
-  }
-  close(fds[1]);
-  char buf[512];
-  ssize_t n;
-  while((n = read(fds[0], buf, sizeof(buf))) > 0) o.out.append(buf, n);
-  close(fds[0]);
-  int status = 0;
-  waitpid(pid, &status, 0);
+  ChildCapture child;
+  if(!child.Start()) return o;
+  if(child.InChild()) Child(ov, flows);
+  int status = child.Wait();
+  o.out = child.out;
   size_t at = o.out.rfind("RESULT ");
   o.clean = WIFEXITED(status) && WEXITSTATUS(status) == 0 && at != std::string::npos;
   if(o.clean) {
@@ -150,8 +138,7 @@ bool CleanRun(const Outcome & o, size_t flows) {
 } // namespace
 
 int main() {
-  // Two classes of equal priority, both waiting from cycle 0. Without the
-  // fix the link alternated between the class queues every flit.
+  // Two classes of equal priority, both waiting from cycle 0.
   {
     std::vector<Flow> fl;
     fl.push_back(F(0, 1, 0));
@@ -169,9 +156,8 @@ int main() {
     }
   }
 
-  // Class 1 outranks class 0 and arrives while class 0's first TLP is on
-  // the wire: it waits for that TLP's tail, then takes the link (priority
-  // still holds at TLP boundaries), and class 0 resumes after it.
+  // Class 1 outranks class 0 and arrives while class 0's first TLP is on the
+  // wire: it waits for that TLP's tail, then takes the link.
   for(uint64_t at = 1; at < (uint64_t)kTlp; ++at) {
     std::vector<Flow> fl;
     fl.push_back(F(0, 1, 0));
@@ -184,8 +170,7 @@ int main() {
     }
   }
 
-  // The same with BookSim's own hold on: it alone did not stop the
-  // higher class.
+  // The same with hold_switch_for_packet on.
   {
     std::vector<Flow> fl;
     fl.push_back(F(0, 1, 0));
@@ -196,7 +181,7 @@ int main() {
   }
 
   // Two GPUs meet at the switch output to G2, the higher class arriving
-  // second: the switch keeps each TLP whole too.
+  // second: the switch keeps each TLP whole.
   {
     std::vector<Flow> fl;
     fl.push_back(F(0, 2, 0));
@@ -204,8 +189,7 @@ int main() {
     CHECK(CleanRun(Run(HighClass1(Vc0(true)), fl), 2));
   }
 
-  // Negative control: with whole_tlp = 0 the same two-class source splits
-  // TLPs, and the check must stop it.
+  // Negative control: with whole_tlp = 0 the same source splits TLPs and the check stops it.
   {
     std::vector<Flow> fl;
     fl.push_back(F(0, 1, 0));

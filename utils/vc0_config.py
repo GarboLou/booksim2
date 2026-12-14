@@ -105,8 +105,7 @@ def vc0_block(radix, args):
                   "pcie_nph = %d; pcie_npd_bytes = %d;     // TODO calibrate" % (c[2], c[3]),
                   "pcie_cplh = %d; pcie_cpld_bytes = %d;   // TODO calibrate" % (c[4], c[5])]
         # A link sends a TLP whole, as real PCIe does. Needs the credits: a TLP
-        # starts only once the receiver has room for all of it, so it never
-        # stalls half-sent while holding the link.
+        # starts only once the receiver has room for all of it.
         if args.split_tlp:
             lines.append("whole_tlp              = 0;   // switches may split TLPs (--split-tlp)")
         else:

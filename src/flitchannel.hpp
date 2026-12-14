@@ -70,15 +70,12 @@ public:
   inline int const & GetSinkPort() const {
     return _routerSinkPort;
   }
-  inline vector<int> const & GetActivity() const {
+  inline vector<long long> const & GetActivity() const {
     return _active;
   }
 
-  // Link bandwidth, expressed as the number of cycles one flit occupies the
-  // wire. 1 (the default) reproduces stock BookSim exactly: a channel that
-  // accepts a flit every cycle. Larger values model a narrower or slower link
-  // (e.g. PCIe Gen5 x8 is half of Gen5 x16, so cycles_per_flit == 2 when a
-  // Gen5 x16 link is defined as 1 flit/cycle).
+  // Link bandwidth as the number of cycles one flit occupies the wire.
+  // 1 (the default) is stock BookSim; larger values model a slower link.
   inline void SetCyclesPerFlit(int cpf) {
     assert(cpf >= 1);
     _cycles_per_flit = cpf;
@@ -88,15 +85,13 @@ public:
   }
 
   // False while the wire is still serializing the previous flit. Callers must
-  // check this before dequeuing, because Channel<Flit>::Send() overwrites its
-  // single input slot unconditionally and would drop the flit on the floor.
+  // check this before Send(), which overwrites its single input slot.
   inline bool IsReady() const {
     return GetSimTime() >= _next_free_time;
   }
 
   // check_whole_tlp: every channel aborts if a flit of one packet crosses it
-  // while another packet's tail has not yet (a TLP split on the wire).
-  // Process-wide; the flow traffic manager sets it from its config.
+  // before another packet's tail (a TLP split on the wire). Process-wide.
   static void SetCheckWholePackets(bool on) { _check_whole_packets = on; }
 
   // Send flit
@@ -118,18 +113,18 @@ private:
   Router const * _routerSink;
   int _routerSinkPort;
 
-  // Link bandwidth: cycles occupied per flit, and the cycle at which the wire
-  // next becomes free.
+  // Cycles occupied per flit, and the cycle at which the wire is free again.
   int _cycles_per_flit;
-  int _next_free_time;
+  SimTime _next_free_time;
 
   static bool _check_whole_packets;
-  int _open_pid;   // packet whose tail has not crossed yet, -1 if none
+  long long _open_pid;   // packet whose tail has not crossed yet, -1 if none
   void _CheckWholePacket(Flit const * f);
 
   // Statistics for Activity Factors
-  vector<int> _active;
-  int _idle;
+  // 64-bit: counted over a whole run.
+  vector<long long> _active;
+  long long _idle;
 };
 
 #endif

@@ -57,7 +57,7 @@ void SelAlloc::Allocate( )
   bool wrapped;
 
   int max_index;
-  int max_pri;
+  Priority max_pri;
 
   vector<int> grants(_outputs, -1);
 

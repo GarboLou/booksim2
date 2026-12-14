@@ -43,7 +43,7 @@ using namespace std ;
 
 Arbiter::Arbiter( Module *parent, const string &name, int size )
   : Module( parent, name ),
-    _size(size), _selected(-1), _highest_pri(numeric_limits<int>::min()),
+    _size(size), _selected(-1), _highest_pri(numeric_limits<Priority>::min()),
     _best_input(-1), _num_reqs(0)
 {
   _request.resize(size);
@@ -51,7 +51,7 @@ Arbiter::Arbiter( Module *parent, const string &name, int size )
     _request[i].valid = false ;
 }
 
-void Arbiter::AddRequest( int input, int id, int pri )
+void Arbiter::AddRequest( int input, int id, Priority pri )
 {
   assert( 0 <= input && input < _size ) ;
   assert( !_request[input].valid );
@@ -62,7 +62,7 @@ void Arbiter::AddRequest( int input, int id, int pri )
   _request[input].pri = pri ;
 }
 
-int Arbiter::Arbitrate( int* id, int* pri )
+int Arbiter::Arbitrate( int* id, Priority* pri )
 {
   if ( _selected != -1 ) {
     if ( id )
